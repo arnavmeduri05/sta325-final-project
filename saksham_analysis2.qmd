@@ -1,0 +1,948 @@
+---
+title: "Modeling Post-Graduation Earnings and Uncertainty Across U.S. College Programs"
+subtitle: "STA 325 Final Project Report"
+author: "Saksham Anand, Abhinav Meduri, and Arnav Meduri"
+date: today
+format:
+  pdf:
+    documentclass: article
+    fontsize: 10pt
+    geometry:
+      - margin=0.75in
+    number-sections: true
+execute:
+  echo: false
+  warning: false
+  message: false
+---
+
+```{r setup}
+suppressPackageStartupMessages({
+  library(tidyverse)
+  library(glmnet)
+  library(mgcv)
+  library(ranger)
+  library(MASS)
+  library(patchwork)
+  library(knitr)
+  library(scales)
+  library(moments)
+})
+
+set.seed(325)
+
+# Minimalist ggplot2 theme matching midterm aesthetic
+theme_report <- function(base_size = 9.5) {
+  theme_minimal(base_size = base_size) +
+    theme(
+      panel.grid.minor = element_blank(),
+      panel.grid.major = element_line(color = "#E5E7EB", linewidth = 0.35),
+      plot.title = element_text(size = base_size + 0.5, face = "plain", color = "#1F2937"),
+      axis.title = element_text(size = base_size - 0.5, color = "#1F2937"),
+      axis.text = element_text(size = base_size - 1.2, color = "#374151"),
+      strip.text = element_text(size = base_size - 0.5, color = "#1F2937"),
+      legend.title = element_text(size = base_size - 0.8),
+      legend.text = element_text(size = base_size - 1.2),
+      legend.position = "bottom"
+    )
+}
+
+col_primary <- "#5B8DBE"
+col_dark    <- "#2D3748"
+
+fmt_int       <- function(x) format(round(x), big.mark = ",", scientific = FALSE, trim = TRUE)
+fmt_pct       <- function(x, d = 1) paste0(format(round(100 * x, d), nsmall = d, trim = TRUE), "%")
+fmt_dol       <- function(x) paste0("$", format(round(x, -2), big.mark = ",", scientific = FALSE, trim = TRUE))
+fmt_dol_exact <- function(x) paste0("$", format(round(x), big.mark = ",", scientific = FALSE, trim = TRUE))
+```
+
+```{r load-and-clean}
+fos_path <- file.path("data", "Most-Recent-Cohorts-Field-of-Study.csv")
+if (!file.exists(fos_path)) {
+  stop("Expected data/Most-Recent-Cohorts-Field-of-Study.csv in the project directory.")
+}
+
+na_tokens <- c("", "NA", "NULL", "PS", "PrivacySuppressed")
+
+fos_raw <- read_csv(
+  fos_path,
+  col_types = cols(.default = col_character()),
+  na = na_tokens,
+  show_col_types = FALSE
+)
+
+n_raw_rows <- nrow(fos_raw)
+n_raw_cols <- ncol(fos_raw)
+n_raw_inst <- n_distinct(fos_raw$UNITID, na.rm = TRUE)
+
+# Restrict to Bachelor's degrees (CREDLEV == 3)
+fos_bach <- fos_raw %>%
+  mutate(CREDLEV_num = suppressWarnings(as.numeric(CREDLEV))) %>%
+  filter(CREDLEV_num == 3)
+
+n_bach_rows <- nrow(fos_bach)
+n_bach_inst <- n_distinct(fos_bach$UNITID, na.rm = TRUE)
+
+# Evaluate non-suppressed coverage across multi-year earnings horizons
+earn_candidates <- c("EARN_MDN_1YR", "EARN_MDN_4YR", "EARN_MDN_5YR", "EARN_MDN_7YR")
+earn_avail <- intersect(earn_candidates, names(fos_bach))
+
+miss_summary <- tibble(column = earn_avail) %>%
+  mutate(
+    n_non_missing = map_int(column, ~ sum(!is.na(suppressWarnings(as.numeric(fos_bach[[.x]]))))),
+    pct_missing   = 1 - n_non_missing / n_bach_rows
+  )
+
+# Select strongest multi-year outcome (4-year vs 5-year) by non-suppressed coverage
+multi_yr <- miss_summary %>% filter(column %in% c("EARN_MDN_4YR", "EARN_MDN_5YR"))
+target_col <- multi_yr %>% arrange(desc(n_non_missing)) %>% slice(1) %>% pull(column)
+target_horizon <- ifelse(target_col == "EARN_MDN_4YR", "4-year", "5-year")
+target_pct_miss <- multi_yr %>% filter(column == target_col) %>% pull(pct_missing)
+
+debt_pct_miss <- mean(is.na(suppressWarnings(as.numeric(fos_bach$DEBT_ALL_STGP_ANY_MDN))))
+
+# Optional check for institution-level Scorecard file in data/
+other_csvs <- setdiff(list.files("data", pattern = "\\.csv$", full.names = TRUE), fos_path)
+inst_joined <- FALSE
+inst_file_used <- NA_character_
+inst_cont_vars <- character(0)
+
+if (length(other_csvs) > 0) {
+  for (f in other_csvs) {
+    hdr <- names(read_csv(f, n_max = 1, show_col_types = FALSE))
+    if ("UNITID" %in% hdr && any(c("COSTT4_A", "INEXPFTE", "AVGFACSAL", "UGDS") %in% hdr)) {
+      inst_raw <- read_csv(
+        f,
+        col_select = any_of(c("UNITID", "COSTT4_A", "INEXPFTE", "AVGFACSAL", "UGDS", "LOCALE", "REGION")),
+        col_types = cols(.default = col_character()),
+        na = na_tokens,
+        show_col_types = FALSE
+      ) %>%
+        distinct(UNITID, .keep_all = TRUE) %>%
+        mutate(across(-UNITID, ~ suppressWarnings(as.numeric(.x))))
+      fos_bach <- fos_bach %>% left_join(inst_raw, by = "UNITID")
+      inst_joined <- TRUE
+      inst_file_used <- basename(f)
+      inst_cont_vars <- intersect(c("COSTT4_A", "INEXPFTE", "AVGFACSAL", "UGDS"), names(inst_raw))
+      break
+    }
+  }
+}
+
+map_cip_family <- function(cip4) {
+  cip2 <- substr(str_pad(as.character(cip4), width = 4, side = "left", pad = "0"), 1, 2)
+  case_when(
+    cip2 %in% c("14", "15") ~ "Engineering & Tech",
+    cip2 %in% c("11") ~ "Computer Science",
+    cip2 %in% c("52") ~ "Business & Management",
+    cip2 %in% c("51") ~ "Health Professions",
+    cip2 %in% c("26", "27", "40", "41") ~ "Math & Natural Sciences",
+    cip2 %in% c("42", "45") ~ "Social Sciences & Psych",
+    cip2 %in% c("13") ~ "Education",
+    cip2 %in% c("09", "10", "16", "23", "24", "38", "50", "54") ~ "Humanities, Arts & Comm",
+    cip2 %in% c("22", "43", "44") ~ "Public Admin & Justice",
+    TRUE ~ "Agriculture, Arch & Other"
+  )
+}
+
+fos_clean_all <- fos_bach %>%
+  mutate(
+    earnings   = suppressWarnings(as.numeric(.data[[target_col]])),
+    debt_mdn   = suppressWarnings(as.numeric(DEBT_ALL_STGP_ANY_MDN)),
+    cnt1       = suppressWarnings(as.numeric(IPEDSCOUNT1)),
+    cnt2       = suppressWarnings(as.numeric(IPEDSCOUNT2)),
+    cohort_tot = case_when(
+      is.na(cnt1) & is.na(cnt2) ~ NA_real_,
+      TRUE ~ coalesce(cnt1, 0) + coalesce(cnt2, 0)
+    ),
+    cip_family = map_cip_family(CIPCODE),
+    control_clean = case_when(
+      CONTROL %in% c("1", "Public") ~ "Public",
+      CONTROL %in% c("2", "Private, nonprofit") ~ "Private, nonprofit",
+      CONTROL %in% c("3", "Private, for-profit") ~ "Private, for-profit",
+      TRUE ~ NA_character_
+    ),
+    main_campus = case_when(
+      MAIN %in% c("1", "1.0") ~ "Main campus",
+      MAIN %in% c("0", "0.0") ~ "Branch campus",
+      TRUE ~ NA_character_
+    ),
+    distance_mod = case_when(
+      DISTANCE %in% c("0", "1", "0.0", "1.0") ~ "In-person / Not distance-only",
+      DISTANCE %in% c("2", "3", "2.0", "3.0") ~ "Distance / Hybrid-online",
+      TRUE ~ NA_character_
+    ),
+    earn_observed = !is.na(earnings) & earnings > 0
+  )
+
+model_df <- fos_clean_all %>%
+  filter(
+    !is.na(earnings), earnings > 0,
+    !is.na(debt_mdn), debt_mdn > 0,
+    !is.na(cohort_tot), cohort_tot >= 0,
+    !is.na(cip_family),
+    !is.na(control_clean),
+    !is.na(main_campus),
+    !is.na(distance_mod)
+  ) %>%
+  mutate(
+    log_earn      = log(earnings),
+    log_debt      = log(debt_mdn),
+    log_cohort    = log1p(cohort_tot),
+    cip_family    = fct_relevel(factor(cip_family), "Business & Management"),
+    control_clean = fct_relevel(factor(control_clean), "Public"),
+    main_campus   = fct_relevel(factor(main_campus), "Main campus"),
+    distance_mod  = fct_relevel(factor(distance_mod), "In-person / Not distance-only")
+  )
+
+extra_cont_names <- character(0)
+if (inst_joined && length(inst_cont_vars) > 0) {
+  for (v in inst_cont_vars) {
+    if (mean(!is.na(model_df[[v]]) & model_df[[v]] > 0) >= 0.80) {
+      new_nm <- paste0("log_", tolower(v))
+      model_df[[new_nm]] <- log(model_df[[v]])
+      extra_cont_names <- c(extra_cont_names, new_nm)
+    }
+  }
+  if (length(extra_cont_names) > 0) {
+    model_df <- model_df %>% filter(if_all(all_of(extra_cont_names), ~ !is.na(.x) & is.finite(.x)))
+  }
+}
+
+n_model      <- nrow(model_df)
+n_model_inst <- n_distinct(model_df$UNITID)
+n_model_cip4 <- n_distinct(model_df$CIPCODE)
+
+skew_raw     <- skewness(model_df$earnings)
+skew_log     <- skewness(model_df$log_earn)
+med_earn_all <- median(model_df$earnings)
+iqr_earn_all <- IQR(model_df$earnings)
+
+supp_df <- fos_clean_all %>%
+  filter(!is.na(cohort_tot), cohort_tot > 0) %>%
+  mutate(
+    cohort_bin = cut(
+      cohort_tot,
+      breaks = c(0, 15, 35, 75, 150, Inf),
+      labels = c("1-15", "16-35", "36-75", "76-150", "151+"),
+      right = TRUE
+    )
+  ) %>%
+  group_by(cohort_bin) %>%
+  summarise(
+    n_programs = n(),
+    pct_suppressed = mean(!earn_observed),
+    .groups = "drop"
+  )
+
+pct_supp_small <- supp_df$pct_suppressed[1]
+pct_supp_large <- supp_df$pct_suppressed[nrow(supp_df)]
+```
+
+```{r modeling-pipeline}
+# Stratified 80/20 train/test split by CIP family
+set.seed(325)
+model_df <- model_df %>% mutate(row_id = row_number())
+train_ids <- model_df %>%
+  group_by(cip_family) %>%
+  slice_sample(prop = 0.80) %>%
+  pull(row_id)
+
+train_df <- model_df %>% filter(row_id %in% train_ids)
+test_df  <- model_df %>% filter(!(row_id %in% train_ids))
+
+n_train <- nrow(train_df)
+n_test  <- nrow(test_df)
+
+cat_vars  <- c("cip_family", "control_clean", "main_campus", "distance_mod")
+cont_vars <- c("log_cohort", "log_debt", extra_cont_names)
+all_vars  <- c(cat_vars, cont_vars)
+
+# ------------------------------------------------------------------
+# Stage 1: Elastic Net variable selection (10-fold CV inside train)
+# ------------------------------------------------------------------
+x_formula <- as.formula(paste("~", paste(all_vars, collapse = " + ")))
+X_train <- model.matrix(x_formula, data = train_df)[, -1]
+y_train <- train_df$log_earn
+X_test  <- model.matrix(x_formula, data = test_df)[, -1]
+y_test  <- test_df$log_earn
+
+set.seed(325)
+foldid_enet <- sample(rep(1:10, length.out = n_train))
+alpha_grid <- c(0.1, 0.25, 0.5, 0.75, 0.9)
+
+enet_fits <- map(alpha_grid, ~ cv.glmnet(
+  x = X_train, y = y_train,
+  alpha = .x,
+  foldid = foldid_enet,
+  standardize = TRUE
+))
+
+enet_cv_tbl <- tibble(
+  alpha = alpha_grid,
+  cvm_min = map_dbl(enet_fits, ~ min(.x$cvm)),
+  cvm_1se = map_dbl(enet_fits, ~ .x$cvm[.x$lambda == .x$lambda.1se][1]),
+  lambda_min = map_dbl(enet_fits, ~ .x$lambda.min),
+  lambda_1se = map_dbl(enet_fits, ~ .x$lambda.1se),
+  n_nonzero_1se = map_int(enet_fits, ~ sum(as.numeric(coef(.x, s = "lambda.1se"))[-1] != 0))
+)
+
+best_alpha_idx  <- which.min(enet_cv_tbl$cvm_min)
+best_alpha      <- enet_cv_tbl$alpha[best_alpha_idx]
+enet_best       <- enet_fits[[best_alpha_idx]]
+best_lambda_1se <- enet_best$lambda.1se
+
+enet_coefs <- coef(enet_best, s = "lambda.1se")
+enet_coef_df <- tibble(
+  term = rownames(enet_coefs)[-1],
+  estimate = as.numeric(enet_coefs)[-1]
+) %>%
+  mutate(
+    selected = abs(estimate) > 1e-8,
+    parent_var = map_chr(term, function(t) {
+      m <- all_vars[map_lgl(all_vars, ~ startsWith(t, .x))]
+      if (length(m) > 0) m[1] else t
+    })
+  )
+
+selected_parents <- enet_coef_df %>%
+  group_by(parent_var) %>%
+  summarise(any_selected = any(selected), .groups = "drop")
+
+sel_cat      <- intersect(cat_vars,  selected_parents$parent_var[selected_parents$any_selected])
+sel_cont     <- intersect(cont_vars, selected_parents$parent_var[selected_parents$any_selected])
+dropped_vars <- setdiff(all_vars, c(sel_cat, sel_cont))
+
+if (length(sel_cat) == 0)  sel_cat  <- c("cip_family", "control_clean")
+if (length(sel_cont) == 0) sel_cont <- c("log_cohort", "log_debt")
+
+pred_enet_log <- as.numeric(predict(enet_best, newx = X_test, s = "lambda.1se"))
+pred_enet_dol <- exp(pred_enet_log)
+
+# ------------------------------------------------------------------
+# Appendix A: Box-Cox check on additive linear specification
+# ------------------------------------------------------------------
+lm_bc_form <- as.formula(paste("earnings ~", paste(c(sel_cat, sel_cont), collapse = " + ")))
+lm_bc <- lm(lm_bc_form, data = train_df)
+bc_res <- boxcox(lm_bc, lambda = seq(-0.5, 0.5, by = 0.005), plotit = FALSE)
+bc_lambda <- bc_res$x[which.max(bc_res$y)]
+bc_ci_idx <- which(bc_res$y >= max(bc_res$y) - qchisq(0.95, 1) / 2)
+bc_ci_low <- min(bc_res$x[bc_ci_idx])
+bc_ci_hi  <- max(bc_res$x[bc_ci_idx])
+bc_contains_zero <- (bc_ci_low <= 0 && bc_ci_hi >= 0)
+
+# ------------------------------------------------------------------
+# Stage 2: GAM with smoothing splines (REML) + interaction check
+# ------------------------------------------------------------------
+gam_add_rhs  <- paste(c(sel_cat, paste0("s(", sel_cont, ", bs = 'tp')")), collapse = " + ")
+gam_add_form <- as.formula(paste("log_earn ~", gam_add_rhs))
+gam_add      <- gam(gam_add_form, data = train_df, method = "REML")
+
+has_int_test <- all(c("cip_family", "control_clean") %in% sel_cat)
+if (has_int_test) {
+  other_cat <- setdiff(sel_cat, c("cip_family", "control_clean"))
+  gam_int_rhs <- paste(
+    c("cip_family * control_clean", other_cat, paste0("s(", sel_cont, ", bs = 'tp')")),
+    collapse = " + "
+  )
+  gam_int_form <- as.formula(paste("log_earn ~", gam_int_rhs))
+  gam_int <- gam(gam_int_form, data = train_df, method = "REML")
+  int_anova <- anova(gam_add, gam_int, test = "F")
+  int_pval <- int_anova[["Pr(>F)"]][2]
+} else {
+  gam_int <- gam_add
+  int_pval <- NA_real_
+}
+
+set.seed(325)
+k_cv <- 5
+foldid_gam <- sample(rep(1:k_cv, length.out = n_train))
+oof_add <- numeric(n_train)
+oof_int <- numeric(n_train)
+
+for (k in 1:k_cv) {
+  tr_k <- train_df[foldid_gam != k, ]
+  va_k <- train_df[foldid_gam == k, ]
+  fit_a <- gam(gam_add_form, data = tr_k, method = "REML")
+  oof_add[foldid_gam == k] <- suppressWarnings(as.numeric(predict(fit_a, newdata = va_k)))
+  if (has_int_test) {
+    fit_i <- gam(gam_int_form, data = tr_k, method = "REML")
+    oof_int[foldid_gam == k] <- suppressWarnings(as.numeric(predict(fit_i, newdata = va_k)))
+  } else {
+    oof_int[foldid_gam == k] <- oof_add[foldid_gam == k]
+  }
+}
+
+cv_rmse_add <- sqrt(mean((train_df$log_earn - oof_add)^2))
+cv_rmse_int <- sqrt(mean((train_df$log_earn - oof_int)^2))
+cv_gain_int <- cv_rmse_add - cv_rmse_int
+
+retain_int      <- has_int_test && !is.na(int_pval) && (int_pval < 0.05) && (cv_gain_int >= 0.002)
+gam_final       <- if (retain_int) gam_int else gam_add
+oof_final       <- if (retain_int) oof_int else oof_add
+gam_final_label <- if (retain_int) "Interaction GAM" else "Additive GAM"
+
+gam_sum <- summary(gam_final)
+smooth_tbl <- as.data.frame(gam_sum$s.table) %>%
+  rownames_to_column("term") %>%
+  as_tibble()
+
+concurv_mat   <- concurvity(gam_final, full = TRUE)
+concurv_worst <- concurv_mat["worst", ]
+
+# ------------------------------------------------------------------
+# Stage 3: 95% Prediction Intervals (Parametric + Out-of-fold Conformal)
+# ------------------------------------------------------------------
+gam_pred_obj <- suppressWarnings(predict(gam_final, newdata = test_df, se.fit = TRUE))
+pred_gam_log <- as.numeric(gam_pred_obj$fit)
+se_fit_gam   <- as.numeric(gam_pred_obj$se.fit)
+sigma_hat    <- sqrt(gam_final$sig2)
+df_res_gam   <- gam_final$df.residual
+t_crit       <- qt(0.975, df = df_res_gam)
+
+se_pred_gam     <- sqrt(se_fit_gam^2 + sigma_hat^2)
+pi_param_lo_dol <- exp(pred_gam_log - t_crit * se_pred_gam)
+pi_param_hi_dol <- exp(pred_gam_log + t_crit * se_pred_gam)
+pred_gam_dol    <- exp(pred_gam_log)
+
+oof_abs_res <- abs(train_df$log_earn - oof_final)
+conf_level  <- ceiling((n_train + 1) * 0.95) / n_train
+q_conf_95   <- as.numeric(quantile(oof_abs_res, probs = min(conf_level, 1), type = 1))
+
+pi_conf_lo_dol <- exp(pred_gam_log - q_conf_95)
+pi_conf_hi_dol <- exp(pred_gam_log + q_conf_95)
+
+cov_param_all <- mean(test_df$earnings >= pi_param_lo_dol & test_df$earnings <= pi_param_hi_dol)
+cov_conf_all  <- mean(test_df$earnings >= pi_conf_lo_dol  & test_df$earnings <= pi_conf_hi_dol)
+wid_param_all <- median(pi_param_hi_dol - pi_param_lo_dol)
+wid_conf_all  <- median(pi_conf_hi_dol  - pi_conf_lo_dol)
+
+q25_cohort    <- quantile(train_df$cohort_tot, 0.25)
+is_small_test <- test_df$cohort_tot <= q25_cohort
+n_small_test  <- sum(is_small_test)
+
+cov_param_small <- mean(test_df$earnings[is_small_test] >= pi_param_lo_dol[is_small_test] &
+                          test_df$earnings[is_small_test] <= pi_param_hi_dol[is_small_test])
+cov_conf_small  <- mean(test_df$earnings[is_small_test] >= pi_conf_lo_dol[is_small_test] &
+                          test_df$earnings[is_small_test] <= pi_conf_hi_dol[is_small_test])
+wid_param_small <- median((pi_param_hi_dol - pi_param_lo_dol)[is_small_test])
+wid_conf_small  <- median((pi_conf_hi_dol  - pi_conf_lo_dol)[is_small_test])
+
+# ------------------------------------------------------------------
+# Stage 4: Random Forest Benchmark (ranger, OOB tuned)
+# ------------------------------------------------------------------
+rf_form <- as.formula(paste("log_earn ~", paste(all_vars, collapse = " + ")))
+p_rf <- length(all_vars)
+mtry_grid <- unique(pmax(1, pmin(p_rf, c(2, 3, 4, floor(sqrt(p_rf)), p_rf))))
+min_node_grid <- c(5, 10, 20)
+
+rf_grid <- expand_grid(mtry = mtry_grid, min.node.size = min_node_grid) %>%
+  mutate(
+    oob_rmse = map2_dbl(mtry, min.node.size, function(m, mn) {
+      fit <- ranger(
+        rf_form, data = train_df,
+        num.trees = 300, mtry = m, min.node.size = mn,
+        seed = 325, num.threads = 1
+      )
+      sqrt(fit$prediction.error)
+    })
+  )
+
+best_rf_row <- rf_grid %>% arrange(oob_rmse) %>% slice(1)
+rf_final <- ranger(
+  rf_form, data = train_df,
+  num.trees = 500,
+  mtry = best_rf_row$mtry,
+  min.node.size = best_rf_row$min.node.size,
+  importance = "permutation",
+  seed = 325,
+  num.threads = 1
+)
+
+pred_rf_log <- as.numeric(predict(rf_final, data = test_df)$predictions)
+pred_rf_dol <- exp(pred_rf_log)
+
+calc_metrics <- function(y_log, y_dol, pred_log, pred_dol) {
+  tibble(
+    log_rmse = sqrt(mean((y_log - pred_log)^2)),
+    dol_rmse = sqrt(mean((y_dol - pred_dol)^2)),
+    dol_mae  = mean(abs(y_dol - pred_dol)),
+    r2_log   = 1 - sum((y_log - pred_log)^2) / sum((y_log - mean(y_log))^2)
+  )
+}
+
+m_enet <- calc_metrics(y_test, test_df$earnings, pred_enet_log, pred_enet_dol)
+m_gam  <- calc_metrics(y_test, test_df$earnings, pred_gam_log,  pred_gam_dol)
+m_rf   <- calc_metrics(y_test, test_df$earnings, pred_rf_log,   pred_rf_dol)
+
+eval_tbl <- bind_rows(
+  m_enet %>% mutate(Model = "Elastic Net (lambda.1se)", PI_Cov = "--"),
+  m_gam  %>% mutate(Model = paste0(gam_final_label, " (Parametric PI)"),
+                    PI_Cov = sprintf("%.1f%%", 100 * cov_param_all)),
+  m_gam  %>% mutate(Model = paste0(gam_final_label, " (Conformal PI)"),
+                    PI_Cov = sprintf("%.1f%%", 100 * cov_conf_all)),
+  m_rf   %>% mutate(Model = "Random Forest (Benchmark)", PI_Cov = "--")
+) %>%
+  dplyr::select(Model, log_rmse, dol_rmse, dol_mae, r2_log, PI_Cov)
+
+gam_vs_rf_log_diff <- m_gam$log_rmse - m_rf$log_rmse
+gam_vs_rf_pct_diff <- 100 * (m_gam$log_rmse - m_rf$log_rmse) / m_rf$log_rmse
+gam_vs_rf_mae_diff <- m_gam$dol_mae - m_rf$dol_mae
+
+# Representative program archetypes
+archetype_specs <- tribble(
+  ~Archetype, ~cip_family, ~control_clean,
+  "Public Engineering",              "Engineering & Tech",      "Public",
+  "Private Nonprofit Comp. Sci.",    "Computer Science",        "Private, nonprofit",
+  "Public Health Professions",       "Health Professions",      "Public",
+  "Public Business",                 "Business & Management",   "Public",
+  "Private Nonprofit Social Sci.",   "Social Sciences & Psych", "Private, nonprofit",
+  "Public Humanities & Arts",        "Humanities, Arts & Comm", "Public",
+  "For-Profit Business",             "Business & Management",   "Private, for-profit"
+)
+
+archetype_df <- archetype_specs %>%
+  rowwise() %>%
+  mutate(
+    sub_cohort = {
+      s <- train_df %>% filter(cip_family == .data$cip_family, control_clean == .data$control_clean)
+      if (nrow(s) >= 10) median(s$cohort_tot) else median(train_df$cohort_tot)
+    },
+    sub_debt = {
+      s <- train_df %>% filter(cip_family == .data$cip_family, control_clean == .data$control_clean)
+      if (nrow(s) >= 10) median(s$debt_mdn) else median(train_df$debt_mdn)
+    }
+  ) %>%
+  ungroup() %>%
+  mutate(
+    log_cohort    = log1p(sub_cohort),
+    log_debt      = log(sub_debt),
+    main_campus   = factor("Main campus", levels = levels(train_df$main_campus)),
+    distance_mod  = factor("In-person / Not distance-only", levels = levels(train_df$distance_mod)),
+    cip_family    = factor(cip_family, levels = levels(train_df$cip_family)),
+    control_clean = factor(control_clean, levels = levels(train_df$control_clean))
+  )
+
+if (length(extra_cont_names) > 0) {
+  for (nm in extra_cont_names) {
+    archetype_df[[nm]] <- median(train_df[[nm]], na.rm = TRUE)
+  }
+}
+
+arch_pred <- suppressWarnings(predict(gam_final, newdata = archetype_df, se.fit = TRUE))
+archetype_df <- archetype_df %>%
+  mutate(
+    fit_log   = as.numeric(arch_pred$fit),
+    se_pred   = sqrt(as.numeric(arch_pred$se.fit)^2 + sigma_hat^2),
+    point_dol = exp(fit_log),
+    lo_dol    = exp(fit_log - t_crit * se_pred),
+    hi_dol    = exp(fit_log + t_crit * se_pred)
+  ) %>%
+  arrange(desc(point_dol))
+
+top_arch <- archetype_df %>% slice(1)
+bot_arch <- archetype_df %>% slice(n())
+cip_medians <- model_df %>%
+  group_by(cip_family) %>%
+  summarise(med_earn = median(earnings), n = n(), .groups = "drop") %>%
+  arrange(desc(med_earn))
+```
+
+# Introduction
+
+Choosing a college and a major is among the largest financial decisions a household makes, yet much of the public guidance available to high school students and their parents relies on institution-level averages. Institutional summaries treat a university as a single financial unit and obscure substantial variation across fields of study within the same school. A graduate in electrical engineering or computer science and a graduate in the humanities from the same campus often face very different starting salaries, earnings trajectories, and debt-to-income burdens. When families compare institutions solely on school-wide medians or admissions selectivity, they risk confusing who a university admits with what a specific program delivers.
+
+In this study, we use program-level data from the U.S. Department of Education's College Scorecard (*Most Recent Cohorts by Field of Study*) to model post-graduation earnings across `r fmt_int(n_model)` U.S. bachelor's degree programs spanning `r fmt_int(n_model_inst)` institutions. We write for high school students and parents with a working familiarity with statistical graphs and regression concepts, and we organize the analysis around three objectives:
+
+1. Estimate how **controllable pre-enrollment choices**---specifically field of study, institutional sector, campus type, delivery modality, program size, and typical federal borrowing---associate with `r target_horizon` post-graduation median earnings, while explicitly excluding student-selection proxies such as average SAT scores and admission rates.
+2. Construct and validate **95% prediction intervals** (lower and upper dollar bounds) for held-out programs, treating these intervals as more informative than point predictions so families can evaluate downside financial risk rather than relying on a single average.
+3. Quantify the predictive trade-off between an interpretable generalized additive model (GAM) and a black-box Random Forest benchmark, while acknowledging clearly what administrative earnings data omit---namely subjective well-being, job satisfaction, and personal fit.
+
+To achieve these goals, we implement a four-stage pipeline on a stratified 80/20 train--test split: Elastic Net for regularized variable selection, a REML-estimated GAM with thin-plate smoothing splines for interpretable nonlinear inference, parametric and out-of-fold conformal 95% prediction intervals for uncertainty quantification, and a tuned Random Forest as a point-prediction benchmark. Supporting technical checks---response transformation diagnostics, interaction tests, and residual diagnostics---are placed in compact lettered appendices (Appendices A--C).
+
+# Data and Exploratory Data Analysis
+
+## Data Source, Filtering Pipeline, and Controllable Framing
+
+The primary dataset (`Most-Recent-Cohorts-Field-of-Study.csv`) contains `r fmt_int(n_raw_rows)` rows and `r fmt_int(n_raw_cols)` columns, where each row represents an institution by 4-digit Classification of Instructional Programs (CIP) field of study by credential level across `r fmt_int(n_raw_inst)` institutions. Because our target audience consists of prospective high school students and parents evaluating four-year degrees, we restrict the dataset to bachelor's degree programs (`CREDLEV == 3`), yielding `r fmt_int(n_bach_rows)` program records across `r fmt_int(n_bach_inst)` institutions. `r if (inst_joined) paste0("We additionally matched controllable institutional characteristics from ", inst_file_used, " by UNITID while excluding admissions selectivity measures.") else "No separate institution-level Scorecard file was present in the data directory, so the entire analysis is constructed strictly from the Field of Study file."`
+
+All privacy-suppression tokens (`"PS"`, `"PrivacySuppressed"`) and null placeholders (`"NULL"`, `""`) were recoded to `NA` on import. Among multi-year earnings horizons, `r target_col` (`r target_horizon` post-graduation median earnings of working, non-enrolled Title IV federal aid recipients) offers the strongest coverage, though `r fmt_pct(target_pct_miss)` of bachelor's program rows remain suppressed or missing, and `r fmt_pct(debt_pct_miss)` lack median federal student loan debt (`DEBT_ALL_STGP_ANY_MDN`). Restricting to complete cases with positive earnings, positive borrowing, and valid controllable predictors leaves `r fmt_int(n_model)` bachelor's programs (`r fmt_int(n_model_cip4)` distinct 4-digit CIP fields across `r fmt_int(n_model_inst)` institutions) for modeling.
+
+A central modeling principle of this study is restricting predictors to attributes that are **observable and controllable prior to enrollment** (@tbl-variables). We deliberately exclude admissions-selectivity proxies such as institutional average SAT score (`SAT_AVG`) and admission rate (`ADM_RATE`). As a structural matter, the pathway $\text{SAT} \rightarrow \text{School} \rightarrow \text{Earnings}$ reflects admissions sorting---who enters a university---rather than a lever a student can pull to increase earnings. We likewise exclude all post-graduation outcomes (e.g., 1-year earnings `EARN_MDN_1YR`, demographic subgroup earnings, and loan repayment rates `BBRR*`) to prevent target leakage. Typical program federal debt (`DEBT_ALL_STGP_ANY_MDN`) is retained as an observable pre-enrollment financing lever published on the Scorecard, though we interpret its association with earnings cautiously rather than causally.
+
+```{r}
+#| label: tbl-variables
+#| tbl-cap: "Summary of response, controllable pre-enrollment predictors, and explicitly excluded variables. All retained predictors are observable to families prior to enrollment; admissions proxies and post-graduation metrics are excluded to avoid confounding and target leakage."
+var_tbl <- tribble(
+  ~Variable, ~Role, ~Type, ~Definition_and_Rationale,
+  paste0("log(", target_col, ")"), "Response", "Continuous", paste0("Log median ", target_horizon, " earnings of working, non-enrolled federal aid recipients."),
+  "cip_family", "Predictor", "Categorical (10)", "2-digit CIP major family grouped from CIPCODE; primary controllable academic lever.",
+  "control_clean", "Predictor", "Categorical (3)", "Institutional sector (Public, Private nonprofit, Private for-profit).",
+  "main_campus", "Predictor", "Categorical (2)", "Main campus vs. branch campus indicator (MAIN).",
+  "distance_mod", "Predictor", "Categorical (2)", "Program delivery modality: in-person/not distance-only vs. distance/online.",
+  "log1p(cohort_tot)", "Predictor", "Continuous", "Log total two-year IPEDS completions (IPEDSCOUNT1 + IPEDSCOUNT2); program scale.",
+  "log(DEBT_ALL_STGP_ANY_MDN)", "Predictor", "Continuous", "Log median federal student debt of program graduates; observable financing lever.",
+  "SAT_AVG, ADM_RATE", "Excluded", "Selection proxy", "Reflects admissions sorting rather than a student-controllable lever.",
+  "EARN_*_1YR, BBRR*", "Excluded", "Post-grad leakage", "Measured after graduation; invalid as pre-enrollment predictors."
+)
+
+kable(
+  var_tbl,
+  col.names = c("Variable", "Role", "Type", "Definition and Modeling Rationale")
+)
+```
+
+## Exploratory Patterns Guiding Model Specification
+
+@fig-eda summarizes four empirical features of the bachelor's program data that directly motivate our modeling choices. First, raw `r target_horizon` median earnings are strongly right-skewed (skewness = `r round(skew_raw, 2)`, median `r fmt_dol(med_earn_all)`, IQR `r fmt_dol(iqr_earn_all)`). Taking natural logarithms compresses the upper tail and reduces skewness to `r round(skew_log, 2)`, allowing additive terms to be interpreted as proportional (percentage) shifts in earnings. A formal Box-Cox check confirms that $\hat{\lambda} = `r round(bc_lambda, 3)`$ lies near zero (Appendix A).
+
+Second, earnings vary substantially across major families and institutional sectors. Median `r target_horizon` earnings range from `r fmt_dol(cip_medians$med_earn[1])` in `r cip_medians$cip_family[1]` to `r fmt_dol(cip_medians$med_earn[nrow(cip_medians)])` in `r cip_medians$cip_family[nrow(cip_medians)]`, with wide dispersion within every field. Third, smooth curves of log earnings against log program cohort size and log typical debt reveal modest curvature rather than strictly linear trends, motivating thin-plate smoothing splines in a GAM. Fourth, privacy suppression (`"PS"`) is tightly linked to cohort size: `r fmt_pct(pct_supp_small)` of programs with 1--15 two-year graduates have suppressed earnings, compared with `r fmt_pct(pct_supp_large)` among programs with more than 150 graduates. Because smaller programs are both more frequently suppressed and subject to greater sampling variability, we explicitly audit prediction interval coverage on the smallest quartile of observed test cohorts.
+
+```{r}
+#| label: fig-eda
+#| fig-width: 7.2
+#| fig-height: 4.5
+#| fig-cap: "Exploratory patterns across U.S. bachelor's degree programs motivating our modeling choices. Top: raw versus log-transformed earnings showing right-skewness compression. Bottom left: earnings by broad CIP major family and institutional sector. Bottom right: smooth curve of log earnings against log cohort size and privacy-suppression rates by two-year IPEDS cohort size."
+p1 <- ggplot(model_df, aes(x = earnings / 1000)) +
+  geom_histogram(bins = 35, fill = col_primary, color = "white", linewidth = 0.15) +
+  labs(title = "Raw earnings distribution", x = paste0(target_horizon, " earnings ($ thousands)"), y = "Programs") +
+  theme_report(8.5)
+
+p1_log <- ggplot(model_df, aes(x = log_earn)) +
+  geom_histogram(bins = 35, fill = col_primary, color = "white", linewidth = 0.15) +
+  labs(title = "Log-transformed earnings", x = "log(Earnings)", y = NULL) +
+  theme_report(8.5)
+
+p2 <- model_df %>%
+  mutate(cip_short = fct_reorder(cip_family, earnings, .fun = median)) %>%
+  ggplot(aes(x = cip_short, y = earnings / 1000, fill = control_clean)) +
+  geom_boxplot(outlier.shape = NA, alpha = 0.85, linewidth = 0.25) +
+  coord_flip(ylim = c(20, 140)) +
+  scale_fill_manual(values = c("Public" = col_primary, "Private, nonprofit" = "#8EB2D6", "Private, for-profit" = "#CBD5E1")) +
+  labs(title = "Earnings by major family and sector", x = NULL, y = "Earnings ($ thousands)", fill = NULL) +
+  theme_report(8.2) +
+  theme(legend.position = "bottom", legend.key.size = unit(0.32, "cm"))
+
+p3 <- ggplot(model_df, aes(x = log_cohort, y = log_earn)) +
+  geom_point(alpha = 0.08, size = 0.6, color = col_primary) +
+  geom_smooth(method = "gam", formula = y ~ s(x, bs = "cs"), color = col_dark, linewidth = 0.8, se = TRUE) +
+  labs(title = "Log earnings vs. log cohort size", x = "log(1 + 2-year completions)", y = "log(Earnings)") +
+  theme_report(8.5)
+
+p4 <- ggplot(supp_df, aes(x = cohort_bin, y = 100 * pct_suppressed)) +
+  geom_col(fill = col_primary, width = 0.65) +
+  labs(title = "Privacy suppression by cohort size", x = "Two-year IPEDS completions", y = "Suppressed (%)") +
+  theme_report(8.5)
+
+((p1 | p1_log) / (p2 | (p3 / p4))) + plot_layout(heights = c(1, 2.2))
+```
+
+# Methodology
+
+We partition the `r fmt_int(n_model)` complete bachelor's programs into a stratified 80% training set (`r fmt_int(n_train)` programs) and 20% held-out test set (`r fmt_int(n_test)` programs), stratified by 2-digit CIP major family (`set.seed(325)`). All tuning, variable selection, cross-validation, and conformal calibration are performed strictly inside the training set to prevent data leakage.
+
+## Stage 1: Variable Selection via Elastic Net
+
+Before fitting a nonlinear model, we perform regularized variable selection using Elastic Net (`glmnet`), which minimizes the penalized least-squares objective:
+
+$$\min_{\beta_0, \beta} \left\{ \frac{1}{2n} \sum_{i=1}^{n} \left( y_i - \beta_0 - \mathbf{x}_i^\top \beta \right)^2 + \lambda \left( \frac{1 - \alpha}{2} \|\beta\|_2^2 + \alpha \|\beta\|_1 \right) \right\},$$ {#eq-enet}
+
+where $y_i = \log(\text{Earnings}_i)$ and $\mathbf{x}_i$ contains standardized continuous predictors and indicator dummies for the categorical levers. We prefer Elastic Net over Ridge regression (which shrinks coefficients without performing selection) and over Lasso alone (which can behave unstably across correlated predictors and multi-level factor dummies). Using identical 10-fold cross-validation splits inside the training set, we tune $\alpha \in \{0.10, 0.25, 0.50, 0.75, 0.90\}$ and select variables retaining nonzero coefficients at the conservative one-standard-error penalty $\lambda_{\text{1se}}$.
+
+## Stage 2: Generalized Additive Model with Smoothing Splines
+
+Using the controllable predictors selected by Elastic Net, we fit a Generalized Additive Model (`mgcv::gam`) with restricted maximum likelihood (`REML`) smoothing-parameter estimation. Thin-plate regression splines $s(\cdot)$ are assigned to each selected continuous predictor so that nonlinearities (such as diminishing returns to program size or curvature in borrowing) are learned smoothly without manual knot placement. We also test whether adding an interaction between major family and institutional sector (`cip_family * control_clean`) improves 5-fold cross-validated log-RMSE inside the training set (Appendix B). We retain the interaction only if it is jointly significant ($p < 0.05$) and reduces 5-fold CV log-RMSE by at least $0.002$; otherwise we retain the simpler additive model to preserve interpretability and limit overfitting.
+
+Our selected final model (`r gam_final_label`) takes the form:
+
+$$\log(\text{Earnings}_i) = \beta_0 + \sum_{m} \beta_m \mathbb{I}(\text{CIP}_{im}) + \sum_{c} \gamma_c \mathbb{I}(\text{Control}_{ic}) `r if ("main_campus" %in% sel_cat) "+ \\delta_1 \\mathbb{I}(\\text{Branch}_i)" else ""` `r if ("distance_mod" %in% sel_cat) "+ \\delta_2 \\mathbb{I}(\\text{Distance}_i)" else ""` `r if (retain_int) "+ \\sum_{m,c} \\theta_{mc} \\mathbb{I}(\\text{CIP}_{im})\\mathbb{I}(\\text{Control}_{ic})" else ""` + f_1\!\left(\log(1 + \text{Cohort}_i)\right) + f_2\!\left(\log(\text{Debt}_i)\right) + \varepsilon_i,$$ {#eq-gam}
+
+where $f_1$ and $f_2$ are smooth thin-plate spline functions penalized for curvature via REML and $\varepsilon_i$ has variance $\sigma^2$. Model assumptions---homoskedasticity, residual normality, leverage, effective degrees of freedom (EDF), and concurvity---are checked in Appendix C.
+
+## Stage 3: 95% Prediction Intervals
+
+For a family comparing college options, a single point estimate is insufficient: two programs with the same expected salary can carry different downside risks. For each held-out program $0$, we construct a parametric 95% prediction interval on the log scale that combines both estimation uncertainty ($\text{SE}_{\text{fit},0}$) and residual variation ($\hat{\sigma}$), then exponentiate to obtain positive dollar bounds:
+
+$$\text{PI}_{0.95}(\text{Earnings}_0) = \left[ \exp\!\left(\hat{y}_0 - t_{0.975,\,\text{df}}\sqrt{\text{SE}_{\text{fit},0}^2 + \hat{\sigma}^2}\right),\; \exp\!\left(\hat{y}_0 + t_{0.975,\,\text{df}}\sqrt{\text{SE}_{\text{fit},0}^2 + \hat{\sigma}^2}\right) \right].$$ {#eq-pi}
+
+Because mild non-normality or heteroskedasticity in administrative earnings data can affect Gaussian intervals, we cross-check @eq-pi against distribution-free **out-of-fold conformal prediction intervals**, $\exp(\hat{y}_0 \pm q_{0.95})$, where $q_{0.95}$ is the empirical 95th percentile of absolute 5-fold out-of-fold training residuals. We evaluate empirical coverage and median dollar width both across the full test set and specifically on the smallest quartile of program cohorts ($\le `r fmt_int(q25_cohort)`$ two-year completions), which is the closest observable analogue to privacy-suppressed programs.
+
+## Stage 4: Random Forest Benchmark
+
+To quantify how much point-prediction accuracy we trade away by choosing an interpretable additive spline model over a flexible nonparametric ensemble, we fit a Random Forest (`ranger`, 500 trees) on the identical predictor set and train--test split, tuning `mtry` and `min.node.size` via out-of-bag RMSE (`mtry` = `r best_rf_row$mtry`, `min.node.size` = `r best_rf_row$min.node.size`). All models are compared on held-out log-RMSE, dollar-RMSE, dollar-MAE, and log-scale $R^2$.
+
+# Results
+
+## Variable Selection and Model Evaluation
+
+Inside the training set, 10-fold cross-validation selected Elastic Net mixing parameter $\alpha = `r best_alpha`$ with $\lambda_{\text{1se}} = `r signif(best_lambda_1se, 3)`$. `r if (length(dropped_vars) == 0) "All candidate controllable predictor groups retained nonzero coefficients at the one-standard-error penalty and were carried forward into the GAM." else paste0("At the one-standard-error penalty, ", paste(dropped_vars, collapse = ", "), " shrank to zero while the remaining controllable predictors were carried forward into the GAM.")` Testing the major-by-sector interaction (`cip_family * control_clean`) yielded a nested $F$-test $p$-value of `r format.pval(int_pval, digits = 3, eps = 0.0001)` and changed 5-fold CV log-RMSE from `r sprintf("%.4f", cv_rmse_add)` to `r sprintf("%.4f", cv_rmse_int)` (Appendix B). `r if (retain_int) "Because the interaction is statistically significant and reduces cross-validated error by at least our 0.002 threshold, we retain the interaction GAM as our primary model." else "Despite statistical significance in the large sample, the cross-validated error reduction falls below our 0.002 decision threshold, so we retain the simpler additive GAM to preserve interpretability and avoid overfitting sparse major-by-sector cells."`
+
+@tbl-eval compares held-out test performance across Elastic Net, our selected `r gam_final_label`, and the Random Forest benchmark. The GAM achieves a held-out log-RMSE of `r sprintf("%.4f", m_gam$log_rmse)` ($R^2 = `r sprintf("%.3f", m_gam$r2_log)`$), corresponding to a mean absolute error of `r fmt_dol_exact(m_gam$dol_mae)` on the dollar scale. Relative to the tuned Random Forest benchmark (log-RMSE `r sprintf("%.4f", m_rf$log_rmse)`, MAE `r fmt_dol_exact(m_rf$dol_mae)`), the GAM differs by `r sprintf("%+.4f", gam_vs_rf_log_diff)` in log-RMSE (`r sprintf("%+.1f", gam_vs_rf_pct_diff)`%) and `r sprintf("%+.0f", gam_vs_rf_mae_diff)` dollars in MAE. In practical terms, the GAM retains nearly all of the predictive signal captured by a flexible tree ensemble using controllable pre-enrollment inputs, while remaining transparent and providing calibrated prediction intervals.
+
+```{r}
+#| label: tbl-eval
+#| tbl-cap: "Held-out test set performance across all candidate models. Log-RMSE and R-squared are evaluated on log(Earnings); dollar RMSE and MAE are computed after exponentiating predictions back to dollars. Empirical 95% prediction interval coverage is reported for both parametric and out-of-fold conformal GAM intervals."
+eval_disp <- eval_tbl %>%
+  mutate(
+    log_rmse = sprintf("%.4f", log_rmse),
+    dol_rmse = paste0("$", format(round(dol_rmse), big.mark = ",", trim = TRUE)),
+    dol_mae  = paste0("$", format(round(dol_mae), big.mark = ",", trim = TRUE)),
+    r2_log   = sprintf("%.3f", r2_log)
+  )
+
+kable(
+  eval_disp,
+  col.names = c("Model", "Test log-RMSE", "Test Dollar RMSE", "Test Dollar MAE", "Test R2 (log)", "95% PI Coverage")
+)
+```
+
+## Interpreting the Model Structure for Families
+
+@fig-gam-effects translates the fitted `r gam_final_label` into concrete patterns for prospective students and parents. Holding institutional sector, campus type, delivery modality, cohort size, and borrowing fixed, **field of study is by far the dominant controllable lever**. Engineering, Computer Science, and Health Professions sit well above the Business & Management baseline, whereas Education and Humanities, Arts & Communications sit substantially below it. Institutional sector (`control_clean`) shifts predicted earnings more modestly than major choice: within any given field, choosing a different major typically moves expected earnings far more than switching between public and private nonprofit institutions.
+
+The smooth curves in the right panels of @fig-gam-effects clarify how continuous program attributes behave. Larger program cohorts (`log_cohort`, EDF = `r round(smooth_tbl$edf[smooth_tbl$term == "s(log_cohort)"], 1)`) are associated with gently higher earnings up to mid-sized departments before flattening out, consistent with larger departments often sitting in established universities with broader employer recruiting networks. Typical federal borrowing (`log_debt`, EDF = `r round(smooth_tbl$edf[smooth_tbl$term == "s(log_debt)"], 1)`) exhibits a nonlinear relationship that should not be read as a recommendation to borrow more: higher typical debt partly reflects program cost and length, and borrowing more does not causally increase salary.
+
+```{r}
+#| label: fig-gam-effects
+#| fig-width: 7.2
+#| fig-height: 3.1
+#| fig-cap: "Interpreting the fitted GAM structure. Left: estimated percentage difference in median earnings by 2-digit CIP major family relative to Business & Management (bars show 95% Wald confidence intervals). Middle and right: estimated smooth partial effects (on the log-earnings scale, with shaded 95% confidence bands) for log program cohort size and log typical federal borrowing."
+pt <- as.data.frame(gam_sum$p.table) %>%
+  rownames_to_column("term") %>%
+  as_tibble()
+
+cip_eff <- pt %>%
+  filter(str_starts(term, "cip_family") & !str_detect(term, ":")) %>%
+  mutate(
+    family = str_remove(term, "^cip_family"),
+    pct_diff = 100 * (exp(Estimate) - 1),
+    lo_pct   = 100 * (exp(Estimate - 1.96 * `Std. Error`) - 1),
+    hi_pct   = 100 * (exp(Estimate + 1.96 * `Std. Error`) - 1)
+  ) %>%
+  bind_rows(tibble(term = "ref", family = "Business & Management (Ref)", Estimate = 0, `Std. Error` = 0,
+                   pct_diff = 0, lo_pct = 0, hi_pct = 0)) %>%
+  mutate(family = fct_reorder(family, pct_diff))
+
+g_cip <- ggplot(cip_eff, aes(x = family, y = pct_diff)) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = col_dark, linewidth = 0.4) +
+  geom_errorbar(aes(ymin = lo_pct, ymax = hi_pct), width = 0.2, color = col_dark, linewidth = 0.45) +
+  geom_point(color = col_primary, size = 2.0) +
+  coord_flip() +
+  labs(title = "Major effect vs. Business (%)", x = NULL, y = "% difference in earnings") +
+  theme_report(8.2)
+
+make_smooth_df <- function(var_name, n_grid = 120) {
+  grid_vals <- seq(
+    quantile(train_df[[var_name]], 0.02),
+    quantile(train_df[[var_name]], 0.98),
+    length.out = n_grid
+  )
+  nd <- train_df[rep(1, n_grid), ]
+  nd$cip_family    <- factor("Business & Management", levels = levels(train_df$cip_family))
+  nd$control_clean <- factor("Public", levels = levels(train_df$control_clean))
+  nd$main_campus   <- factor("Main campus", levels = levels(train_df$main_campus))
+  nd$distance_mod  <- factor("In-person / Not distance-only", levels = levels(train_df$distance_mod))
+  for (v in sel_cont) nd[[v]] <- median(train_df[[v]])
+  nd[[var_name]] <- grid_vals
+  pr <- suppressWarnings(predict(gam_final, newdata = nd, type = "terms", se.fit = TRUE))
+  s_col <- paste0("s(", var_name, ")")
+  tibble(
+    x = grid_vals,
+    fit = as.numeric(pr$fit[, s_col]),
+    se  = as.numeric(pr$se.fit[, s_col])
+  )
+}
+
+sm_coh <- make_smooth_df("log_cohort")
+sm_dbt <- make_smooth_df("log_debt")
+
+g_coh <- ggplot(sm_coh, aes(x = x, y = fit)) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = col_dark, linewidth = 0.35) +
+  geom_ribbon(aes(ymin = fit - 1.96 * se, ymax = fit + 1.96 * se), fill = col_primary, alpha = 0.22) +
+  geom_line(color = col_primary, linewidth = 0.85) +
+  labs(title = "Smooth: log cohort size", x = "log(1 + 2-year completions)", y = "Partial effect (log scale)") +
+  theme_report(8.2)
+
+g_dbt <- ggplot(sm_dbt, aes(x = x, y = fit)) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = col_dark, linewidth = 0.35) +
+  geom_ribbon(aes(ymin = fit - 1.96 * se, ymax = fit + 1.96 * se), fill = col_primary, alpha = 0.22) +
+  geom_line(color = col_primary, linewidth = 0.85) +
+  labs(title = "Smooth: log typical debt", x = "log(Median federal debt)", y = NULL) +
+  theme_report(8.2)
+
+(g_cip | g_coh | g_dbt) + plot_layout(widths = c(1.55, 1, 1))
+```
+
+## Prediction Intervals and Decision Guidance for Families
+
+On the full held-out test set, parametric 95% prediction intervals achieve `r fmt_pct(cov_param_all)` empirical coverage with a median interval width of `r fmt_dol(wid_param_all)`, while distribution-free out-of-fold conformal intervals achieve `r fmt_pct(cov_conf_all)` coverage with a median width of `r fmt_dol(wid_conf_all)`. The close agreement between parametric and conformal intervals indicates that mild tail deviations in the log residuals (Appendix C) do not meaningfully distort interval calibration. When we restrict attention to the smallest quartile of test cohorts ($n = `r fmt_int(n_small_test)`$ programs with $\le `r fmt_int(q25_cohort)`$ two-year graduates), empirical coverage is `r fmt_pct(cov_param_small)` for parametric intervals (median width `r fmt_dol(wid_param_small)`) and `r fmt_pct(cov_conf_small)` for conformal intervals (median width `r fmt_dol(wid_conf_small)`). Families evaluating smaller departments---including those suppressed as `"PS"` in College Scorecard---should therefore anticipate at least as much earnings uncertainty as observed in this smallest-cohort slice.
+
+@fig-archetypes and @tbl-archetypes illustrate why **prediction intervals matter more than point estimates** when families compare concrete college and major archetypes. Although `r top_arch$Archetype` has a higher point estimate (`r fmt_dol(top_arch$point_dol)`) than `r bot_arch$Archetype` (`r fmt_dol(bot_arch$point_dol)`), the 95% intervals across mid-tier and high-tier archetypes overlap substantially. Focusing on the lower bound of each range allows parents and students to stress-test whether a given borrowing plan remains manageable under a conservative post-graduation outcome rather than banking on an average.
+
+```{r}
+#| label: fig-archetypes
+#| fig-width: 6.8
+#| fig-height: 2.5
+#| fig-cap: "Predicted 95% earnings ranges (lower bound, point estimate, and upper bound) across seven representative bachelor's program archetypes, evaluated at each archetype's typical cohort size and federal borrowing for main-campus, in-person programs. Wide overlapping intervals highlight why point estimates alone can mislead families."
+arch_plot_df <- archetype_df %>%
+  mutate(Archetype = fct_reorder(Archetype, point_dol))
+
+ggplot(arch_plot_df, aes(x = Archetype, y = point_dol / 1000)) +
+  geom_linerange(aes(ymin = lo_dol / 1000, ymax = hi_dol / 1000), color = col_primary, linewidth = 1.6, alpha = 0.75) +
+  geom_point(color = col_dark, size = 2.4) +
+  coord_flip() +
+  scale_y_continuous(labels = function(x) paste0("$", x, "k")) +
+  labs(
+    title = paste0("Predicted ", target_horizon, " earnings ranges across representative program archetypes"),
+    x = NULL,
+    y = "Predicted earnings (95% prediction interval and point estimate)"
+  ) +
+  theme_report(8.8)
+```
+
+```{r}
+#| label: tbl-archetypes
+#| tbl-cap: "Predicted 95% earnings intervals for representative bachelor's program archetypes (main-campus, in-person programs evaluated at archetype-median cohort size and typical federal debt). Lower bounds provide a conservative benchmark for evaluating debt affordability."
+arch_tbl <- archetype_df %>%
+  transmute(
+    Archetype    = Archetype,
+    Typical_Debt = paste0("$", format(round(sub_debt, -2), big.mark = ",", trim = TRUE)),
+    Lower_95     = paste0("$", format(round(lo_dol, -2), big.mark = ",", trim = TRUE)),
+    Point_Est    = paste0("$", format(round(point_dol, -2), big.mark = ",", trim = TRUE)),
+    Upper_95     = paste0("$", format(round(hi_dol, -2), big.mark = ",", trim = TRUE))
+  )
+
+kable(
+  arch_tbl,
+  col.names = c("Program Archetype", "Typical Debt", "95% Lower Bound", "Point Estimate", "95% Upper Bound")
+)
+```
+
+# Conclusion and Limitations
+
+Using program-level College Scorecard data across `r fmt_int(n_model)` U.S. bachelor's degree programs, we built an interpretable modeling framework tailored to high school students and parents. Three practical conclusions follow from our results. First, **major choice matters far more than institutional sector** in explaining `r target_horizon` post-graduation earnings among controllable pre-enrollment decisions. Second, **our `r gam_final_label` retains nearly the same predictive accuracy as a tuned Random Forest benchmark** (within `r sprintf("%.1f", abs(gam_vs_rf_pct_diff))`% on log-RMSE) while offering transparent smooth curves and well-calibrated 95% prediction intervals (`r fmt_pct(cov_param_all)` parametric and `r fmt_pct(cov_conf_all)` conformal coverage on held-out programs). Third, **uncertainty intervals are wide and overlap across many program pairs**, reinforcing that families should evaluate downside earnings bounds alongside debt commitments rather than chasing small differences in point predictions.
+
+Several limitations bound what these results can establish:
+
+- **Observational associations, not causal effects:** Even after excluding `SAT_AVG` and `ADM_RATE`, students self-select into majors and institutions based on unmeasured preferences, preparation, and family networks. Our estimates describe conditional earnings distributions for past graduates rather than guaranteed causal returns for an individual student.
+- **Title IV federal-aid sample and privacy suppression:** College Scorecard tracks only graduates who received federal financial aid and are working and not enrolled in further schooling. Moreover, `r fmt_pct(target_pct_miss)` of bachelor's program rows have suppressed earnings---predominantly smaller cohorts (`r fmt_pct(pct_supp_small)` suppressed among 1--15 graduate cohorts). Predictions for very small or newly launched programs carry extra uncertainty beyond our observed test set.
+- **Unmeasured non-financial outcomes:** Earnings and debt capture only one dimension of college value. College Scorecard contains no measures of **happiness, job satisfaction, work-life balance, intellectual fulfillment, or personal fit**. A lower-earning field that aligns closely with a student's strengths and career satisfaction may represent a better household decision than a higher-earning field with poor fit. Future work could link CIP fields to occupational outlook and job-quality descriptors from O*NET and the Bureau of Labor Statistics, or incorporate alumni well-being surveys alongside financial intervals.
+
+{{< pagebreak >}}
+
+# Appendix {.unnumbered}
+
+## Appendix A: Response Transformation Check {.unnumbered}
+
+To formally verify the logarithmic transformation of `r target_col`, we applied the Box-Cox procedure to an additive linear model using the selected controllable predictors on the training set. The maximum likelihood estimate is $\hat{\lambda} = `r round(bc_lambda, 3)`$ with an approximate 95% likelihood-ratio confidence interval of $[`r round(bc_ci_low, 3)`,\, `r round(bc_ci_hi, 3)`]$ (`r if (bc_contains_zero) "which contains zero" else "which lies close to zero"`). Combined with the reduction in skewness from `r round(skew_raw, 2)` on the raw dollar scale to `r round(skew_log, 2)` on the log scale, taking natural logarithms stabilizes residual variance and allows coefficients to be interpreted as proportional rather than absolute dollar changes (@tbl-boxcox).
+
+```{r}
+#| label: tbl-boxcox
+#| tbl-cap: "Box-Cox power transformation check and skewness comparison on the training set. Because lambda-hat sits near zero and raw earnings are strongly right-skewed, we model log(Earnings) for variance stabilization and proportional interpretation."
+bc_tbl <- tibble(
+  Response       = target_col,
+  Raw_Skewness   = round(skew_raw, 3),
+  Log_Skewness   = round(skew_log, 3),
+  Lambda_Hat     = round(bc_lambda, 3),
+  CI_95          = sprintf("[%.3f, %.3f]", bc_ci_low, bc_ci_hi),
+  Transformation = "log"
+)
+
+kable(
+  bc_tbl,
+  col.names = c("Response", "Raw Skewness", "Log Skewness", "Lambda-hat", "95% CI", "Used")
+)
+```
+
+## Appendix B: Elastic Net Selection and Interaction Check {.unnumbered}
+
+Across our 10-fold cross-validation grid for Elastic Net, $\alpha = `r best_alpha`$ minimized CV error (`r sprintf("%.4f", min(enet_cv_tbl$cvm_min))` MSE on the log scale), retaining `r enet_cv_tbl$n_nonzero_1se[best_alpha_idx]` nonzero dummy/continuous terms at $\lambda_{\text{1se}} = `r signif(best_lambda_1se, 3)`$. @tbl-interaction compares the additive GAM against the interaction GAM (`cip_family * control_clean`) using 5-fold cross-validation inside the training set and a nested $F$-test. `r if (retain_int) "Because the interaction reduced CV log-RMSE by at least 0.002 and was statistically significant, it was retained." else "Because the reduction in CV log-RMSE was smaller than our 0.002 threshold, we retained the simpler additive specification to preserve interpretability and limit variance in sparse major-by-sector cells."`
+
+```{r}
+#| label: tbl-interaction
+#| tbl-cap: "Comparison of the additive GAM against a candidate major-by-sector interaction GAM on the training set. Total EDF counts parametric and effective spline degrees of freedom; an interaction is retained only if it is significant at the 5% level and reduces 5-fold CV log-RMSE by at least 0.002."
+int_tbl <- tibble(
+  Specification = c("Additive GAM (no interaction)", "Interaction GAM (CIP x Sector)"),
+  EDF_Total     = c(round(sum(gam_add$edf), 1), round(sum(gam_int$edf), 1)),
+  CV_log_RMSE   = c(sprintf("%.4f", cv_rmse_add), sprintf("%.4f", cv_rmse_int)),
+  F_test_p      = c("--", format.pval(int_pval, digits = 3, eps = 0.0001)),
+  Retained      = c(ifelse(!retain_int, "Yes", "No"), ifelse(retain_int, "Yes", "No"))
+)
+
+kable(
+  int_tbl,
+  col.names = c("GAM Specification", "Total EDF", "5-Fold CV log-RMSE", "Nested F-test p", "Retained")
+)
+```
+
+## Appendix C: GAM Regression Diagnostics and Concurvity {.unnumbered}
+
+@fig-diagnostics displays the standard 2$\times$2 diagnostic panel for the final `r gam_final_label` on the training set. Residuals are centered near zero across the fitted range with no strong systematic curvature, the scale-location curve is approximately flat across most fitted values, and leverage/Cook's distance values remain small relative to the large sample size ($n_{\text{train}} = `r fmt_int(n_train)`$). The Normal Q--Q plot shows slightly heavier tails than an exact Gaussian distribution, which motivated our out-of-fold conformal prediction interval cross-check in Section 4. @tbl-smooth-diag reports the effective degrees of freedom, approximate $F$-test $p$-values, and worst-case concurvity for each smooth term; all concurvity values remain well below levels that would destabilize smooth estimates.
+
+```{r}
+#| label: fig-diagnostics
+#| fig-width: 6.8
+#| fig-height: 3.8
+#| fig-cap: "2x2 regression diagnostic panel for the final GAM on the training set: residuals versus fitted values (top left), normal Q-Q plot of standardized residuals (top right), scale-location plot (bottom left), and standardized residuals versus leverage sized by Cook's distance (bottom right)."
+diag_df <- tibble(
+  fitted  = fitted(gam_final),
+  resid   = residuals(gam_final, type = "response"),
+  std_res = residuals(gam_final, type = "scaled.pearson"),
+  hat     = gam_final$hat
+) %>%
+  mutate(
+    cooks_d = (std_res^2 * hat) / (sum(gam_final$edf) * (1 - pmin(hat, 0.999))^2)
+  )
+
+set.seed(325)
+diag_plot_df <- if (nrow(diag_df) > 4000) slice_sample(diag_df, n = 4000) else diag_df
+
+d1 <- ggplot(diag_plot_df, aes(x = fitted, y = resid)) +
+  geom_point(alpha = 0.22, size = 0.7, color = col_primary) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = col_dark, linewidth = 0.4) +
+  geom_smooth(method = "loess", se = FALSE, color = col_dark, linewidth = 0.7) +
+  labs(title = "Residuals vs fitted", x = "Fitted", y = "Residual") +
+  theme_report(8.2)
+
+d2 <- ggplot(diag_plot_df, aes(sample = std_res)) +
+  stat_qq(alpha = 0.28, size = 0.7, color = col_primary) +
+  stat_qq_line(linetype = "dashed", color = col_dark, linewidth = 0.45) +
+  labs(title = "Normal Q-Q", x = "Theoretical quantiles", y = "Standardized residual") +
+  theme_report(8.2)
+
+d3 <- ggplot(diag_plot_df, aes(x = fitted, y = sqrt(abs(std_res)))) +
+  geom_point(alpha = 0.22, size = 0.7, color = col_primary) +
+  geom_smooth(method = "loess", se = FALSE, color = col_dark, linewidth = 0.7) +
+  labs(title = "Scale-location", x = "Fitted", y = "sqrt(|standardized residual|)") +
+  theme_report(8.2)
+
+d4 <- ggplot(diag_plot_df, aes(x = hat, y = std_res, size = cooks_d)) +
+  geom_point(alpha = 0.35, color = col_primary) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = col_dark, linewidth = 0.4) +
+  scale_size_continuous(range = c(0.6, 3.8), name = "Cook's D") +
+  labs(title = "Residuals vs leverage", x = "Leverage", y = "Standardized residual") +
+  theme_report(8.2) +
+  theme(legend.position = "right")
+
+(d1 | d2) / (d3 | d4)
+```
+
+```{r}
+#| label: tbl-smooth-diag
+#| tbl-cap: "Smooth-term diagnostics for the final GAM. Effective degrees of freedom (EDF) above 1 confirm nonlinear curvature, while low worst-case concurvity indicates that smooth predictors are not collinear with other model terms."
+smooth_diag_tbl <- smooth_tbl %>%
+  mutate(
+    Worst_Concurvity = map_dbl(term, ~ if (.x %in% names(concurv_worst)) concurv_worst[[.x]] else NA_real_),
+    edf              = round(edf, 2),
+    Ref.df           = round(Ref.df, 2),
+    F_stat           = round(F, 2),
+    p_val            = format.pval(`p-value`, digits = 3, eps = 0.0001),
+    Worst_Concurvity = sprintf("%.3f", Worst_Concurvity)
+  ) %>%
+  dplyr::select(term, edf, Ref.df, F_stat, p_val, Worst_Concurvity)
+
+kable(
+  smooth_diag_tbl,
+  col.names = c("Smooth Term", "EDF", "Ref. df", "F-statistic", "p-value", "Worst Concurvity")
+)
+```
