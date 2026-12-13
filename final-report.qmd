@@ -1,0 +1,1510 @@
+---
+title: "Institutional Resources and First-Year Retention at U.S. Public Universities"
+author: "Arnav Meduri, Abhinav Meduri, and Saksham Anand"
+
+format:
+  pdf:
+    fontsize: 10pt
+    geometry:
+      - left=0.75in
+      - right=0.75in
+      - top=0.9in
+      - bottom=0.9in
+    keep-tex: true
+    number-sections: true
+    fig-caption: true
+    fig-pos: "!htbp"
+    include-in-header:
+      text: |
+        \usepackage{float}
+        \floatplacement{table}{!htbp}
+        \usepackage{placeins}
+        \renewcommand{\topfraction}{0.9}
+        \renewcommand{\bottomfraction}{0.8}
+        \renewcommand{\textfraction}{0.07}
+        \renewcommand{\floatpagefraction}{0.85}
+        \setcounter{topnumber}{3}
+        \setcounter{totalnumber}{5}
+        \usepackage{booktabs}
+        \usepackage{array}
+        \usepackage{makecell}
+        \makeatletter\@secpenalty=0\makeatother
+
+execute:
+  warning: false
+  message: false
+  echo: false
+
+editor: visual
+---
+
+```{r}
+#| label: load-packages
+
+library(tidyverse)
+library(mgcv)
+library(glmnet)
+library(randomForest)
+library(knitr)
+library(patchwork)
+
+set.seed(325)
+```
+
+```{r}
+#| label: helper-functions
+
+# Shared formatting for every table in the report.
+latex_table <- function(df, caption, align = NULL, col_names = NULL,
+                        font_size = 9, row_spacing = 1.2,
+                        column_spacing = 4, label = NULL) {
+  caption <- str_replace_all(caption, "(?<!\\\\)%", "\\\\%")
+  tabular <- knitr::kable(
+    df, format = "latex", booktabs = TRUE, escape = FALSE,
+    row.names = FALSE, align = align, linesep = "",
+    col.names = if (is.null(col_names)) colnames(df) else col_names
+  )
+  cat(paste(c(
+    "\\begin{table}[!htbp]", "\\centering", "\\begingroup",
+    sprintf("\\fontsize{%d}{%d}\\selectfont", font_size, font_size + 3),
+    sprintf("\\setlength{\\tabcolsep}{%dpt}", column_spacing),
+    sprintf("\\renewcommand{\\arraystretch}{%s}", row_spacing),
+    sprintf("\\caption{%s}", caption),
+    if (!is.null(label)) sprintf("\\label{%s}", label),
+    as.character(tabular), "\\endgroup", "\\end{table}"
+  ), collapse = "\n"), "\n")
+}
+
+skewness <- function(x) {
+  x <- x[!is.na(x)]
+  mean((x - mean(x))^3) / sd(x)^3
+}
+
+pct <- function(x, digits = 1) round(100 * x, digits)
+fmt_int <- function(x) format(round(x), big.mark = ",", trim = TRUE)
+fmt_p <- function(p) if_else(p < 1e-4, "$< 0.0001$", formatC(p, format = "f", digits = 4))
+r2 <- function(x) sprintf("%.2f", x)
+r3 <- function(x) sprintf("%.3f", x)
+```
+
+```{r}
+#| label: clean-data
+
+# All predictors describe the 2023-24 academic year, the first year of the
+# students who entered in fall 2023 and whose return in fall 2024 defines
+# retention. Scorecard yearly files are labeled by IPEDS collection year, so
+# fall 2023 measures come from MERGED2023_24 and 2023-24 Pell share and net
+# price (reported a year later) come from MERGED2024_25.
+read_sc <- function(path, vars) {
+  read_csv(path, col_select = all_of(vars),
+           col_types = cols(.default = col_character()),
+           na = c("", "NA", "NULL", "PS", "PrivacySuppressed")) |>
+    mutate(across(-any_of(c("INSTNM", "STABBR")), as.numeric))
+}
+
+fall23 <- read_sc("data/merged2324.csv", c(
+  "UNITID", "INSTNM", "STABBR", "ST_FIPS", "PREDDEG", "CONTROL", "MAIN",
+  "DISTANCEONLY", "UGDS", "SAT_AVG", "ADM_RATE", "OPENADMP", "UG25ABV",
+  "PFTFAC", "STUFACR", "AVGFACSAL"
+))
+
+ay2324 <- read_sc("data/merged2425.csv", c(
+  "UNITID", "RET_FT4", "PCTPELL", "NPT4_PUB", "NPT41_PUB"
+))
+
+# IPEDS finance, fiscal year 2024 (July 2023 to June 2024), public (GASB)
+# institutions: expenses, appropriations and endowment per FTE student.
+drvf <- read_csv("data/drvf2024.csv", show_col_types = FALSE) |>
+  rename_with(toupper) |>
+  transmute(UNITID, INST = F1INSTFT, ACSP = F1ACSPFT, STSV = F1STSVFT,
+            INSU = F1INSUFT, STAP = F1STAPFT, LCAP = F1LCAPFT,
+            ENDOW = F1ENDMFT)
+
+# IPEDS student financial aid, 2023-24: institutional grants to first-time,
+# full-time undergraduates (average amount among recipients and share).
+sfa <- read_csv("data/sfa2324.csv", show_col_types = FALSE,
+                locale = locale(encoding = "latin1")) |>
+  rename_with(toupper) |>
+  select(UNITID, IGRNT_P, IGRNT_A)
+
+# IPEDS fall 2024 enrollment, retention part: the adjusted fall 2023 cohort.
+ef <- read_csv("data/ef2024d.csv", show_col_types = FALSE) |>
+  select(UNITID, RRFTCTA, RET_NMF)
+
+# IPEDS 2023 directory: locale, census region and 2021 Carnegie class.
+hd <- read_csv("data/hd2023.csv", show_col_types = FALSE,
+               locale = locale(encoding = "latin1")) |>
+  select(UNITID, LOCALE, C21BASIC, OBEREG)
+
+merged <- fall23 |>
+  inner_join(ay2324, by = "UNITID") |>
+  left_join(drvf, by = "UNITID") |>
+  left_join(sfa, by = "UNITID") |>
+  left_join(ef, by = "UNITID") |>
+  left_join(hd, by = "UNITID")
+
+n_dup <- sum(duplicated(merged$UNITID))
+
+academies <- c(
+  "United States Air Force Academy", "United States Coast Guard Academy",
+  "United States Naval Academy", "United States Merchant Marine Academy",
+  "United States Military Academy"
+)
+
+sample_steps <- tibble(step = character(), n = integer())
+add_step <- function(df, label) {
+  force(df)
+  sample_steps <<- bind_rows(sample_steps, tibble(step = label, n = nrow(df)))
+  df
+}
+candidates <- merged |>
+  filter(CONTROL == 1, PREDDEG == 3, ST_FIPS <= 56) |>
+  add_step("Public, predominantly bachelor's, 50 states and D.C.") |>
+  filter(!is.na(RET_FT4), UGDS >= 100) |>
+  add_step("Reported retention, at least 100 undergraduates") |>
+  filter(!is.na(RRFTCTA), RRFTCTA >= 30) |>
+  add_step("Retention cohort of at least 30 students") |>
+  filter(!is.na(INST), INST > 0) |>
+  add_step("Reported finance data") |>
+  filter(!INSTNM %in% academies, DISTANCEONLY != 1) |>
+  add_step("Excluding service academies and online-only universities")
+colleges_raw <- candidates |> filter(MAIN == 1) |>
+  add_step("Main campuses (final sample)")
+branches_raw <- candidates |> filter(MAIN == 0)
+n_branch <- nrow(branches_raw)
+
+# Retention computed from the IPEDS counts should match the Scorecard rate.
+ret_check <- max(abs(colleges_raw$RET_NMF / colleges_raw$RRFTCTA -
+                       colleges_raw$RET_FT4))
+
+lg1p <- function(x) log1p(x / 1000)
+region_labels <- c("New England", "Mid East", "Great Lakes", "Plains",
+                   "Southeast", "Southwest", "Rocky Mountains", "Far West")
+
+prep_vars <- function(df) {
+  df |>
+    mutate(
+      ret = 100 * RET_FT4,
+      cohort = RRFTCTA,
+      l_cohort = log(RRFTCTA),
+      carnegie = factor(
+        case_when(C21BASIC %in% 15:17 ~ "Doctoral",
+                  C21BASIC %in% 18:20 ~ "Master's",
+                  .default = "Baccalaureate/Other"),
+        levels = c("Doctoral", "Master's", "Baccalaureate/Other")
+      ),
+      locale = factor(c("City", "Suburb", "Town", "Rural")[LOCALE %/% 10],
+                      levels = c("City", "Suburb", "Town", "Rural")),
+      region = factor(region_labels[OBEREG], levels = region_labels),
+      open = as.integer(OPENADMP == 1),
+      ADM = if_else(is.na(ADM_RATE) & open == 1, 1, ADM_RATE),
+      sat = SAT_AVG,
+      sat_miss = as.integer(is.na(SAT_AVG)),
+      l_ugds = log(UGDS),
+      # Reported zero appropriations are kept, with an indicator, since some
+      # reflect funding routed through another channel (Colorado's student
+      # stipend, recorded as tuition) and others no state funding at all.
+      approp = coalesce(STAP, 0) + coalesce(LCAP, 0),
+      approp_zero = as.integer(approp == 0),
+      l_approp = lg1p(approp),
+      l_endow = lg1p(ENDOW),
+      l_inst = log(INST / 1000),
+      l_acsp = lg1p(ACSP),
+      l_stsv = lg1p(STSV),
+      l_insu = lg1p(INSU),
+      facsal = AVGFACSAL / 1000,
+      stufac = STUFACR,
+      ftfac = 100 * PFTFAC,
+      igrant = IGRNT_A / 1000,
+      igrant_p = IGRNT_P,
+      net = NPT4_PUB / 1000,
+      net_low = NPT41_PUB / 1000,
+      pell = 100 * PCTPELL,
+      age25 = 100 * UG25ABV
+    )
+}
+
+colleges <- prep_vars(colleges_raw)
+branches <- prep_vars(branches_raw)
+n_final <- nrow(colleges)
+
+ctrl_num <- c("sat", "ADM", "pell", "age25", "l_ugds", "l_approp", "l_endow")
+ctrl_bin <- c("sat_miss", "open", "approp_zero")
+ctrl_fac <- c("carnegie", "locale", "region")
+resources <- c("l_inst", "l_acsp", "l_stsv", "l_insu", "facsal", "stufac",
+               "ftfac", "igrant", "igrant_p", "net_low")
+impute_vars <- c(ctrl_num, resources, "net")
+
+resource_names <- c(
+  l_inst = "Instructional spending",
+  l_acsp = "Academic support spending",
+  l_stsv = "Student services spending",
+  l_insu = "Institutional support spending",
+  facsal = "Average faculty salary",
+  stufac = "Student-faculty ratio",
+  ftfac = "Full-time faculty share",
+  igrant = "Average institutional grant",
+  igrant_p = "Share receiving institutional grant",
+  net = "Average net price",
+  net_low = "Net price, family income under \\$30K"
+)
+
+ctrl_names <- c(
+  sat = "Average SAT", ADM = "Admission rate", pell = "Pell share",
+  age25 = "Share aged 25 or older", l_ugds = "Undergraduate enrollment",
+  l_approp = "State and local appropriations", l_endow = "Endowment"
+)
+
+missing_share <- colMeans(is.na(colleges[, impute_vars]))
+n_approp_zero <- sum(colleges$approp_zero)
+n_open <- sum(colleges$open)
+sat_ret <- tapply(colleges$ret, colleges$sat_miss, mean)
+neg_net_low <- colleges |> filter(net_low < 0)
+```
+
+```{r}
+#| label: eda-statistics
+
+# Median imputation (computed on the training data) used in all models.
+impute_median <- function(train, test, vars) {
+  for (v in vars) {
+    m <- median(train[[v]], na.rm = TRUE)
+    train[[v]][is.na(train[[v]])] <- m
+    test[[v]][is.na(test[[v]])] <- m
+  }
+  list(train = train, test = test)
+}
+eda <- impute_median(colleges, colleges, impute_vars)$train
+
+ret_summary <- summary(colleges$ret)
+ret_sd <- sd(colleges$ret)
+ret_skew <- skewness(colleges$ret)
+low_ret <- colleges |> arrange(ret) |> slice(1)
+
+# Skewness of each variable before and after the transformation used.
+skew_tbl <- tibble(
+  raw = c("INST", "ACSP", "STSV", "INSU", "ENDOW", "approp", "UGDS",
+          "RRFTCTA"),
+  trans = c("l_inst", "l_acsp", "l_stsv", "l_insu", "l_endow", "l_approp",
+            "l_ugds", "l_cohort"),
+  label = c("Instructional spending per FTE", "Academic support per FTE",
+            "Student services per FTE", "Institutional support per FTE",
+            "Endowment per FTE", "Appropriations per FTE",
+            "Undergraduate enrollment", "Entering cohort size"),
+  form = c("$\\log(x)$", rep("$\\log(1 + x)$", 5), "$\\log(x)$",
+           "$\\log(x)$"),
+  before = map_dbl(raw, \(v) skewness(colleges[[v]])),
+  after = map_dbl(trans, \(v) skewness(colleges[[v]]))
+)
+
+# Marginal relationships on the available observations for each predictor.
+marginal <- map_dfr(c(ctrl_num, resources, "net"), \(v) {
+  dd <- colleges |> filter(!is.na(.data[[v]]))
+  lin <- gam(as.formula(paste("ret ~", v)), data = dd)
+  spl <- gam(as.formula(paste0("ret ~ s(", v, ", k = 5)")), data = dd,
+             method = "REML")
+  tibble(var = v, r = cor(dd[[v]], dd$ret),
+         edf = sum(spl$edf) - 1, d_aic = AIC(lin) - AIC(spl))
+})
+get_r <- function(v) marginal$r[marginal$var == v]
+
+group_ret <- function(g) {
+  colleges |>
+    group_by(.data[[g]]) |>
+    summarise(n = n(), mean = mean(ret), sd = sd(ret), .groups = "drop")
+}
+carnegie_ret <- group_ret("carnegie")
+locale_ret <- group_ret("locale")
+region_ret <- group_ret("region")
+
+# Correlations among predictors and variance inflation factors.
+cor_vars <- c(ctrl_num, resources, "net")
+cor_mat <- cor(colleges[, cor_vars], use = "pairwise.complete.obs")
+vif <- map_dbl(set_names(cor_vars), \(v) {
+  1 / (1 - summary(lm(as.formula(paste(v, "~ .")),
+                      data = eda[, cor_vars]))$r.squared)
+})
+
+# Student and institutional characteristics: ordinary penalized splines.
+ctrl_terms <- paste(
+  "s(sat, k = 5) + sat_miss + s(ADM, k = 5) + open + s(pell, k = 5) +",
+  "s(age25, k = 5) + s(l_ugds, k = 5) + s(l_approp, k = 5) + approp_zero +",
+  "s(l_endow, k = 5) + carnegie + locale + region"
+)
+ctrl_linear <- paste(
+  "sat + sat_miss + ADM + open + pell + age25 + l_ugds + l_approp +",
+  "approp_zero + l_endow + carnegie + locale + region"
+)
+base_eda <- gam(as.formula(paste("ret ~", ctrl_terms)), data = eda,
+                method = "REML")
+base_eda_lin <- gam(as.formula(paste("ret ~", ctrl_linear)), data = eda,
+                    method = "REML")
+ctrl_aic_gain <- AIC(base_eda_lin) - AIC(base_eda)
+
+# Each resource added on its own to the baseline: spline versus linear.
+conditional <- map_dfr(c(resources, "net"), \(v) {
+  spl <- gam(as.formula(paste0("ret ~ ", ctrl_terms, " + s(", v, ", k = 5)")),
+             data = eda, method = "REML")
+  lin <- gam(as.formula(paste("ret ~", ctrl_terms, "+", v)), data = eda,
+             method = "REML")
+  st <- summary(spl)$s.table
+  tibble(var = v, edf = st[nrow(st), "edf"], p = st[nrow(st), "p-value"],
+         lin_p = summary(lin)$p.pv[[v]],
+         gain = AIC(base_eda) - AIC(spl), spline_gain = AIC(lin) - AIC(spl))
+})
+cond_get <- function(v, what) conditional[[what]][conditional$var == v]
+n_cond_sig <- sum(conditional$p[conditional$var %in% resources] < 0.05)
+
+# Residual spread from the baseline by thirds of cohort size and Pell share.
+tercile <- function(x) cut(x, quantile(x, c(0, 1 / 3, 2 / 3, 1)),
+                           include.lowest = TRUE)
+spread <- eda |>
+  mutate(r = residuals(base_eda), fit = fitted(base_eda),
+         size_t = tercile(cohort), pell_t = tercile(pell))
+sd_size <- spread |> group_by(size_t) |> summarise(s = sd(r)) |> pull(s)
+sd_pell <- spread |> group_by(pell_t) |> summarise(s = sd(r)) |> pull(s)
+resid_skew <- skewness(spread$r)
+
+# Resource smooths use a shrinkage basis, so that unhelpful resources can be
+# shrunk to zero while the characteristics are left unpenalized.
+ts_terms <- function(v) paste0("s(", v, ", k = 5, bs = 'ts')", collapse = " + ")
+fit_full_eda <- gam(as.formula(paste("ret ~", ctrl_terms, "+", ts_terms(resources))),
+                    data = eda, method = "REML")
+no_inst <- ts_terms(setdiff(resources, "l_inst"))
+interaction_forms <- c(
+  net_low_pell = paste(ts_terms(resources), "+ ti(net_low, pell, k = 4)"),
+  stsv_pell = paste(ts_terms(resources), "+ ti(l_stsv, pell, k = 4)"),
+  igrant_pell = paste(ts_terms(resources), "+ ti(igrant, pell, k = 4)"),
+  # Separate instructional spending curves by Carnegie class, replacing the
+  # common curve so that the model remains identifiable.
+  inst_carnegie = paste(no_inst, "+ s(l_inst, by = carnegie, k = 5)")
+)
+int_aic <- map_dbl(interaction_forms, \(rhs) {
+  f <- gam(as.formula(paste("ret ~", ctrl_terms, "+", rhs)), data = eda,
+           method = "REML")
+  AIC(fit_full_eda) - AIC(f)
+})
+
+pell_slopes <- eda |>
+  mutate(pell_t = factor(tercile(pell), labels = c("Low", "Middle", "High"))) |>
+  group_by(pell_t) |>
+  summarise(slope = coef(lm(ret ~ net_low))[2], .groups = "drop")
+```
+
+```{r}
+#| label: cross-validation
+#| cache: true
+
+# Repeated 10-fold cross-validation. Imputation, Elastic Net selection and
+# model fitting are repeated inside every training fold.
+n_rep <- 5
+n_fold <- 10
+
+x_formula <- as.formula(paste("~", paste(c(ctrl_num, ctrl_bin, ctrl_fac,
+                                           resources), collapse = " + ")))
+xmat <- function(df) model.matrix(x_formula, df)[, -1]
+
+alphas <- c(0.25, 0.5, 0.75, 1)
+
+en_select <- function(train) {
+  x <- xmat(train)
+  pf <- if_else(colnames(x) %in% resources, 1, 0)
+  folds <- sample(rep(1:10, length.out = nrow(x)))
+  fits <- map(alphas, \(a) cv.glmnet(x, train$ret, alpha = a,
+                                     penalty.factor = pf, foldid = folds))
+  best <- which.min(map_dbl(fits, \(f) min(f$cvm)))
+  pick <- function(s) {
+    b <- as.matrix(coef(fits[[best]], s = s))[, 1]
+    intersect(resources, names(b)[b != 0])
+  }
+  list(sel_1se = pick("lambda.1se"), sel_min = pick("lambda.min"),
+       alpha = alphas[best])
+}
+
+smooths <- function(v) {
+  if (length(v) == 0) "" else paste("+", paste0("s(", v, ", k = 5)",
+                                                collapse = " + "))
+}
+linears <- function(v) if (length(v) == 0) "" else paste("+", paste(v, collapse = " + "))
+
+f_base <- as.formula(paste("ret ~", ctrl_terms))
+f_en <- function(sel) as.formula(paste("ret ~", ctrl_terms, smooths(sel)))
+f_lin <- function(sel) as.formula(paste("ret ~", ctrl_terms, linears(sel)))
+f_all <- as.formula(paste("ret ~", ctrl_terms, "+", ts_terms(resources)))
+f_int <- as.formula(paste("ret ~", ctrl_terms, "+", ts_terms(resources),
+                          "+ ti(net_low, pell, k = 4)"))
+
+# Location-scale model: log(sigma - 0.01) = gamma_0 + h1(log n) + h2(Pell).
+scale_formula <- ~ s(l_cohort, k = 5) + s(pell, k = 5)
+
+interval_const <- function(fit, test) {
+  p <- predict(fit, test, se.fit = TRUE)
+  s <- sqrt(p$se.fit^2 + fit$sig2)
+  tibble(c_lo = p$fit - 1.96 * s, c_hi = p$fit + 1.96 * s)
+}
+interval_ls <- function(fit, test) {
+  p <- predict(fit, test, se.fit = TRUE)
+  sd_i <- 1 / predict(fit, test, type = "response")[, 2]
+  s <- sqrt(p$se.fit[, 1]^2 + sd_i^2)
+  tibble(ls = p$fit[, 1], ls_lo = ls - 1.96 * s, ls_hi = ls + 1.96 * s)
+}
+
+rf_vars <- c(ctrl_num, ctrl_bin, ctrl_fac, resources)
+
+cv_pred <- list()
+cv_sel <- list()
+
+for (r in seq_len(n_rep)) {
+  folds <- sample(rep(seq_len(n_fold), length.out = n_final))
+  for (k in seq_len(n_fold)) {
+    split <- impute_median(colleges[folds != k, ], colleges[folds == k, ],
+                           impute_vars)
+    train <- split$train
+    test <- split$test
+
+    en <- en_select(train)
+    m_base <- gam(f_base, data = train, method = "REML")
+    m_en <- gam(f_en(en$sel_1se), data = train, method = "REML")
+    m_enmin <- gam(f_en(en$sel_min), data = train, method = "REML")
+    m_lin <- gam(f_lin(en$sel_min), data = train, method = "REML")
+    m_all <- gam(f_all, data = train, method = "REML")
+    m_int <- gam(f_int, data = train, method = "REML")
+    m_ls <- gam(list(f_all, scale_formula), family = gaulss(),
+                data = train, method = "REML")
+    m_rf <- randomForest(x = train[, rf_vars], y = train$ret, ntree = 500)
+
+    cv_sel[[length(cv_sel) + 1]] <- tibble(
+      rep = r, fold = k, var = resources,
+      sel_1se = resources %in% en$sel_1se, sel_min = resources %in% en$sel_min,
+      alpha = en$alpha
+    )
+    cv_pred[[length(cv_pred) + 1]] <- bind_cols(
+      tibble(rep = r, fold = k, UNITID = test$UNITID, y = test$ret,
+             cohort = test$cohort, pell = test$pell,
+             base = predict(m_base, test), en = predict(m_en, test),
+             enmin = predict(m_enmin, test), lin = predict(m_lin, test),
+             all = predict(m_all, test), int = predict(m_int, test),
+             rf = predict(m_rf, test[, rf_vars])),
+      interval_const(m_all, test),
+      interval_ls(m_ls, test)
+    )
+  }
+}
+
+cv_pred <- bind_rows(cv_pred)
+cv_sel <- bind_rows(cv_sel)
+
+# Sensitivity: folds that keep all universities in a state together.
+states <- unique(colleges$STABBR)
+state_fold <- setNames(sample(rep(seq_len(n_fold), length.out = length(states))),
+                       states)
+group_folds <- state_fold[colleges$STABBR]
+state_pred <- tibble(y = colleges$ret, base = NA_real_, all = NA_real_)
+for (k in seq_len(n_fold)) {
+  split <- impute_median(colleges[group_folds != k, ],
+                         colleges[group_folds == k, ], impute_vars)
+  state_pred$base[group_folds == k] <-
+    predict(gam(f_base, data = split$train, method = "REML"), split$test)
+  state_pred$all[group_folds == k] <-
+    predict(gam(f_all, data = split$train, method = "REML"), split$test)
+}
+```
+
+```{r}
+#| label: cv-summaries
+
+model_labels <- c(
+  base = "Baseline GAM (characteristics only)",
+  en = "Elastic Net GAM, one-standard-error rule",
+  enmin = "Elastic Net GAM, minimum-error rule",
+  lin = "Linear resources, minimum-error rule",
+  all = "Penalized-selection GAM, constant variance",
+  ls = "Penalized-selection GAM, location-scale (final)",
+  int = "Constant-variance GAM + net price $\\times$ Pell share",
+  rf = "Random forest (all predictors)"
+)
+model_cols <- names(model_labels)
+
+# Accuracy pooled over all out-of-fold predictions within each repetition.
+rep_metrics <- cv_pred |>
+  pivot_longer(all_of(model_cols), names_to = "model", values_to = "pred") |>
+  group_by(model, rep) |>
+  summarise(rmse = sqrt(mean((y - pred)^2)), mae = mean(abs(y - pred)),
+            r2 = 1 - sum((y - pred)^2) / sum((y - mean(y))^2),
+            .groups = "drop")
+
+cv_summary <- rep_metrics |>
+  group_by(model) |>
+  summarise(rmse_sd = sd(rmse), rmse = mean(rmse), mae = mean(mae),
+            r2_sd = sd(r2), r2 = mean(r2), .groups = "drop")
+metric <- function(m, what) cv_summary[[what]][cv_summary$model == m]
+
+fold_rmse <- cv_pred |>
+  pivot_longer(all_of(model_cols), names_to = "model", values_to = "pred") |>
+  group_by(model, rep, fold) |>
+  summarise(rmse = sqrt(mean((y - pred)^2)), .groups = "drop") |>
+  pivot_wider(names_from = model, values_from = rmse)
+rep_wide <- rep_metrics |>
+  select(model, rep, rmse) |>
+  pivot_wider(names_from = model, values_from = rmse)
+diff_rmse <- function(a, b) {
+  c(mean = mean(rep_wide[[a]] - rep_wide[[b]]),
+    share = mean(fold_rmse[[a]] < fold_rmse[[b]]))
+}
+gain_all <- diff_rmse("ls", "base")
+gain_enmin <- diff_rmse("enmin", "base")
+gain_spline <- diff_rmse("enmin", "lin")
+gain_all_en <- diff_rmse("ls", "enmin")
+gain_ls_const <- diff_rmse("ls", "all")
+gain_int <- diff_rmse("int", "all")
+gain_rf <- diff_rmse("rf", "ls")
+
+state_metric <- function(col) {
+  e <- state_pred$y - state_pred[[col]]
+  c(rmse = sqrt(mean(e^2)),
+    r2 = 1 - sum(e^2) / sum((state_pred$y - mean(state_pred$y))^2))
+}
+state_base <- state_metric("base")
+state_all <- state_metric("all")
+
+sel_freq <- cv_sel |>
+  group_by(var) |>
+  summarise(freq_1se = mean(sel_1se), freq_min = mean(sel_min),
+            .groups = "drop") |>
+  arrange(desc(freq_min))
+n_sel <- cv_sel |>
+  group_by(rep, fold) |>
+  summarise(n_1se = sum(sel_1se), n_min = sum(sel_min), .groups = "drop")
+alpha_counts <- cv_sel |> distinct(rep, fold, alpha) |> count(alpha)
+
+covered_c <- with(cv_pred, y >= c_lo & y <= c_hi)
+covered_ls <- with(cv_pred, y >= ls_lo & y <= ls_hi)
+coverage <- cv_pred |>
+  mutate(cov_c = covered_c, cov_ls = covered_ls, size_t = tercile(cohort)) |>
+  group_by(size_t) |>
+  summarise(n = n() / n_rep, cov_c = mean(cov_c), w_c = mean(c_hi - c_lo),
+            cov_ls = mean(cov_ls), w_ls = mean(ls_hi - ls_lo),
+            .groups = "drop")
+coverage_pell <- cv_pred |>
+  mutate(cov_ls = covered_ls, pell_t = tercile(pell)) |>
+  group_by(pell_t) |>
+  summarise(cov_ls = mean(cov_ls), .groups = "drop")
+cov_c_all <- mean(covered_c)
+cov_ls_all <- mean(covered_ls)
+w_c_all <- mean(cv_pred$c_hi - cv_pred$c_lo)
+w_ls_all <- mean(cv_pred$ls_hi - cv_pred$ls_lo)
+below_ls <- mean(cv_pred$y < cv_pred$ls_lo)
+above_ls <- mean(cv_pred$y > cv_pred$ls_hi)
+above_100 <- mean(cv_pred$ls_hi > 100)
+below_0 <- mean(cv_pred$ls_lo < 0)
+```
+
+```{r}
+#| label: final-models
+
+# The final model is the location-scale GAM; its constant-variance version
+# (same mean specification) is used for comparison and for diagnostics that
+# are only defined for single-predictor models (Cook's distance, k-index,
+# concurvity).
+m_base_final <- gam(f_base, data = eda, method = "REML")
+m_const_final <- gam(f_all, data = eda, method = "REML")
+m_ls_final <- gam(list(f_all, scale_formula), family = gaulss(),
+                  data = eda, method = "REML")
+m_final <- m_ls_final
+m_rf_final <- randomForest(x = eda[, rf_vars], y = eda$ret, ntree = 500,
+                           importance = TRUE)
+rf_importance <- importance(m_rf_final)[, 1] |> sort(decreasing = TRUE)
+
+# Smooth terms of the mean part of a model (the scale terms of a
+# location-scale model are labeled s.1).
+smooth_summary <- function(m) {
+  summary(m)$s.table |>
+    as_tibble(rownames = "term") |>
+    filter(!str_detect(term, "^s\\.1")) |>
+    mutate(var = str_remove_all(term, "s\\(|\\)"))
+}
+final_smooth <- smooth_summary(m_final)
+evidence_of <- function(st) {
+  st |>
+    filter(var %in% resources, edf > 0.5, `p-value` < 0.05) |>
+    arrange(`p-value`) |>
+    pull(var)
+}
+evidence <- evidence_of(final_smooth)
+shrunk <- final_smooth |> filter(var %in% resources, edf < 0.1) |> pull(var)
+
+# Hypothetical profile: a public master's university in a city in the
+# Southeast, with every numerical predictor at its median.
+typical <- eda[1, ]
+for (v in impute_vars) typical[[v]] <- median(eda[[v]])
+typical$sat_miss <- 0
+typical$open <- 0
+typical$approp_zero <- 0
+typical$carnegie <- factor("Master's", levels(eda$carnegie))
+typical$locale <- factor("City", levels(eda$locale))
+typical$region <- factor("Southeast", levels(eda$region))
+typical$cohort <- median(eda$cohort)
+typical$l_cohort <- log(typical$cohort)
+
+# Predicted retention at the 25th and 75th percentiles of one predictor,
+# from the location-scale model: point predictions, 95% prediction
+# intervals, and a 95% confidence interval for the difference.
+scenario_for <- function(v, model = m_ls_final) {
+  g <- typical[rep(1, 2), ]
+  g[[v]] <- quantile(eda[[v]], c(0.25, 0.75))
+  pl <- interval_ls(model, g)
+  xp <- predict(model, g, type = "lpmatrix")
+  lpi <- attr(xp, "lpi")[[1]]
+  d <- xp[2, lpi] - xp[1, lpi]
+  se <- sqrt(drop(t(d) %*% vcov(model)[lpi, lpi] %*% d))
+  tibble(var = v, lo = g[[v]][1], hi = g[[v]][2],
+         pred_lo = pl$ls[1], pred_hi = pl$ls[2], diff = pl$ls[2] - pl$ls[1],
+         diff_lo = diff - 1.96 * se, diff_hi = diff + 1.96 * se,
+         pi_lo_25 = pl$ls_lo[1], pi_hi_25 = pl$ls_hi[1],
+         pi_lo_75 = pl$ls_lo[2], pi_hi_75 = pl$ls_hi[2])
+}
+scenario <- map_dfr(evidence, scenario_for)
+scenario_ctrl <- map_dfr(c("sat", "pell", "l_ugds"), scenario_for)
+typical_pred <- interval_ls(m_ls_final, typical)
+sdiff <- function(v, tbl = scenario) tbl$diff[tbl$var == v]
+```
+
+```{r}
+#| label: sensitivity
+#| cache: true
+
+# Change in predicted retention between the 25th and 75th percentiles of a
+# predictor, for alternative specifications fitted to all universities.
+iqr_diff <- function(model, v) {
+  if (!paste0("s(", v, ")") %in% rownames(summary(model)$s.table)) return(NA)
+  g <- typical[rep(1, 2), ]
+  g[[v]] <- quantile(eda[[v]], c(0.25, 0.75))
+  diff(predict(model, g)[, 1])
+}
+fit_ls <- function(f, data) {
+  gam(list(f, scale_formula), family = gaulss(), data = data, method = "REML")
+}
+sens_row <- function(label, model, n) {
+  st <- smooth_summary(model)
+  tibble(Specification = label, n = n,
+         net_low = iqr_diff(model, "net_low"),
+         net = iqr_diff(model, "net"),
+         facsal = iqr_diff(model, "facsal"),
+         evidence = paste(resource_names[evidence_of(st)], collapse = "; "))
+}
+cooks <- cooks.distance(m_const_final)
+most_influential <- eda$INSTNM[which.max(cooks)]
+
+f_both <- update(f_all, as.formula(paste(". ~ . + s(net, k = 5, bs = 'ts')")))
+f_avg <- as.formula(paste("ret ~", ctrl_terms, "+",
+                          ts_terms(c(setdiff(resources, "net_low"), "net"))))
+cc <- eda |> filter(sat_miss == 0)
+f_cc <- update(f_all, . ~ . - sat_miss)
+with_branches <- impute_median(bind_rows(colleges, branches),
+                               bind_rows(colleges, branches), impute_vars)$train
+zero_missing <- colleges |>
+  mutate(l_approp = if_else(approp_zero == 1, NA_real_, l_approp))
+zero_missing <- impute_median(zero_missing, zero_missing, impute_vars)$train
+f_zero <- update(f_all, . ~ . - approp_zero)
+
+sensitivity <- bind_rows(
+  sens_row("Final model", m_final, n_final),
+  sens_row("Both net price measures", fit_ls(f_both, eda), n_final),
+  sens_row("Average net price instead of low-income", fit_ls(f_avg, eda),
+           n_final),
+  sens_row(paste("Excluding", most_influential),
+           fit_ls(f_all, eda[-which.max(cooks), ]), n_final - 1),
+  sens_row("Universities reporting SAT only", fit_ls(f_cc, cc), nrow(cc)),
+  sens_row("Including branch campuses", fit_ls(f_all, with_branches),
+           nrow(with_branches)),
+  sens_row("Zero appropriations treated as missing",
+           fit_ls(f_zero, zero_missing), n_final)
+)
+```
+
+# Introduction
+
+Each fall, public four-year universities in the United States enroll hundreds of thousands of first-time students, but a substantial share of these students do not return for a second year. Nationally, across all types of institutions, 69.5% of students who began college in fall 2023 were still enrolled at their starting institution the following fall.[^nsc] First-year retention is an early indicator of whether students are likely to complete a degree: students who leave may accumulate debt without earning a degree, while universities may lose future tuition revenue. Public four-year universities also received an average of \$10,820 per full-time-equivalent (FTE) student in state and local education appropriations in fiscal year 2024,[^sheeo] making resource allocation an important consideration for university administrators and policymakers. Prior research suggests that resource allocation is related to student persistence; for example, Webber and Ehrenberg (2010) found that spending on student services was associated with higher persistence and graduation rates, particularly at institutions serving students with greater financial need.[^webber] However, universities with greater resources also tend to enroll students with stronger academic preparation, making it difficult to distinguish the associations of institutional resources with retention from those of student characteristics.
+
+[^nsc]: National Student Clearinghouse Research Center, "Persistence and Retention: Fall 2023 Beginning Cohort," 2025, https://nscresearchcenter.org/persistence-retention/.
+
+[^sheeo]: State Higher Education Executive Officers Association, "State Higher Education Finance: FY 2024," 2025, https://shef.sheeo.org.
+
+[^webber]: D. A. Webber and R. G. Ehrenberg, "Do Expenditures Other Than Instructional Expenditures Affect Graduation and Persistence Rates in American Higher Education?" *Economics of Education Review* 29, no. 6 (2010): 947--958.
+
+In this analysis, we combined College Scorecard and Integrated Postsecondary Education Data System (IPEDS) data for `r n_final` public four-year universities to study first-year retention. Our target audience is administrators at public universities responsible for budget allocation, financial aid, and student retention initiatives. We focused on two research questions:
+
+1.  Which institutional resources are associated with first-year retention after accounting for differences in student and institutional characteristics?
+2.  How accurately and reliably can first-year retention be predicted from these characteristics and resources?
+
+To address these questions, we first examined the relationships between retention and the characteristics and resources of public universities through exploratory data analysis (EDA). Our subsequent modeling approach focused on estimating these relationships while also assessing the accuracy and uncertainty of our predictions. We describe our modeling approach and the motivation behind our methodological choices in Section 3.
+
+# Data
+
+## Data Sources
+
+Our data come from the U.S. Department of Education's College Scorecard[^scorecard] and four Integrated Postsecondary Education Data System (IPEDS) files[^ipeds]: finance data for fiscal year 2024, student financial aid data for 2023--24, fall 2024 enrollment data (which report each university's retention cohort), and the 2023 institutional directory. Our response is the first-year retention rate, the percentage of first-time, full-time bachelor's-degree-seeking students who entered a university in fall 2023 and were still enrolled there in fall 2024. This was the most recent entering class with retention data available at the time of our analysis, and to align our predictors with this cohort, we used data describing the 2023--24 academic year, the first year of these students. Each university is weighted equally in our analysis.
+
+[^scorecard]: U.S. Department of Education, College Scorecard (2023--24 and 2024--25 files), https://collegescorecard.ed.gov/data/.
+
+[^ipeds]: NCES, IPEDS Complete Data Files (DRVF2024, SFA2324, EF2024D, HD2023), https://nces.ed.gov/ipeds/datacenter/DataFiles.aspx.
+
+We restricted our analysis to public, predominantly bachelor's-degree-granting universities in the 50 states and Washington, D.C., to improve comparability in institutional funding structures and tuition policies. We required at least 100 undergraduates, a retention cohort of at least 30 students (since rates for very small cohorts are highly variable), and reported finance data, and excluded the five federally funded service academies and fully online universities. We also focused on main campuses, excluding `r n_branch` branch campuses, several of which serve as entry points to a main campus; including them did not change our conclusions (Appendix D). Our final sample consisted of `r n_final` universities (Appendix A).
+
+We considered two groups of candidate predictors (Table \ref{tbl-variables}). Student and institutional characteristics describe each university's students, mission, location, and funding, and were retained in every model. Institutional resources describe aspects of university spending, staffing, and financial aid that administrators can influence through resource allocation decisions. Average SAT score was missing for `r pct(missing_share["sat"])`% of universities (possibly reflecting test-optional admissions), and these universities had lower mean retention (`r round(sat_ret[["1"]], 1)`%) than those reporting scores (`r round(sat_ret[["0"]], 1)`%), so we imputed missing scores using the median and added a missing-score indicator. For the `r n_open` open-admission universities, we assigned missing admission rates a value of 1 and included an open-admission indicator. Ten universities reported no state or local appropriations, so we kept these zeros and added an indicator. The remaining predictors were missing for at most `r pct(max(missing_share[names(missing_share) != "sat"]))`% of universities and were median-imputed within each training fold.
+
+
+```{r}
+#| label: variable-table
+#| results: asis
+
+tibble(
+  Group = c("Response", "Characteristics", rep("", 9), "Resources",
+            rep("", 6)),
+  Variable = c(
+    "First-year retention rate, first-time full-time bachelor's-seeking (\\%)",
+    "Average SAT score (with missing indicator)",
+    "Admission rate (with open-admission indicator)",
+    "Share of all undergraduates receiving Pell Grants",
+    "Share of undergraduates aged 25 or older",
+    "Undergraduate enrollment (log)",
+    "State and local appropriations per FTE (log; with zero indicator)",
+    "Endowment assets per FTE (log)",
+    "Carnegie Classification (2021 basic): doctoral (research or professional doctorates), master's (mainly master's degrees), baccalaureate/other",
+    "Locale: city, suburb, town, rural",
+    "Geographic region (eight BEA regions)",
+    "Instructional and academic support spending per FTE (log)",
+    "Student services and institutional support spending per FTE (log)",
+    "Average monthly salary of full-time instructional faculty",
+    "Student-faculty ratio; full-time faculty share",
+    "Average institutional grant among recipients; share receiving one",
+    "Net price for Title IV recipients with family income under \\$30,000",
+    "Average net price for Title IV recipients (examined, not modeled)"
+  ),
+  `Data source` = c("Scorecard 2024--25", "Scorecard 2023--24",
+             "Scorecard 2023--24", "Scorecard 2024--25",
+             "Scorecard 2023--24", "Scorecard 2023--24", "IPEDS finance",
+             "IPEDS finance", "IPEDS directory", "IPEDS directory",
+             "IPEDS directory", "IPEDS finance", "IPEDS finance",
+             "Scorecard 2023--24", "Scorecard 2023--24",
+             "IPEDS financial aid", "Scorecard 2024--25",
+             "Scorecard 2024--25"),
+  Period = c("Fall 2023 cohort", "Fall 2023", "Fall 2023", "2023--24",
+             "Fall 2023", "Fall 2023", "FY 2024", "FY 2024", "2023", "2023",
+             "2023", "FY 2024", "FY 2024", "2023--24", "Fall 2023",
+             "2023--24", "2023--24", "2023--24")
+) |>
+  latex_table(
+    caption = paste(
+      "Candidate variables considered in our analysis (before variable",
+      "selection), with the data source for each and the period the data",
+      "describe.",
+      "Fiscal year (FY) 2024 runs from July 2023 to June 2024. FTE denotes",
+      "full-time-equivalent students; spending is institution-wide. Grants",
+      "and net price refer to first-time, full-time students."
+    ),
+    align = c("p{2.0cm}", "p{9.1cm}", "p{2.7cm}", "p{2.2cm}"), font_size = 7,
+    row_spacing = 1.0, column_spacing = 3, label = "tbl-variables"
+  )
+```
+
+## Exploratory Data Analysis
+
+### Univariate EDA
+
+We began our EDA by examining the distribution of first-year retention (@fig-univariate, top left). Retention was approximately symmetric and unimodal, with a slight left skew (skewness = `r r2(ret_skew)`). The mean retention rate was `r round(ret_summary[["Mean"]], 1)`% and the median was `r round(ret_summary[["Median"]], 1)`%, with the middle 50% of universities between `r round(ret_summary[["1st Qu."]], 1)`% and `r round(ret_summary[["3rd Qu."]], 1)`% and a standard deviation of `r round(ret_sd, 1)` percentage points. To facilitate interpretation, we modeled retention on its original percentage scale and evaluated this choice through residual diagnostics (Appendix C). We retained the lowest reported retention rate (`r low_ret$INSTNM`, `r round(low_ret$ret, 1)`%), as we found no evidence of a reporting error. In contrast, the distributions of spending, endowment, appropriations, enrollment, and cohort size were strongly right-skewed (e.g., instructional spending per FTE had a skewness of `r r2(skew_tbl$before[1])`). We applied logarithmic transformations to reduce right skewness and examine how retention varies with proportional differences in these predictors (Appendix A).
+
+```{r}
+#| label: fig-univariate
+#| fig-width: 7.2
+#| fig-height: 2.1
+#| fig-cap: "Distribution of first-year retention (top left), retention by Carnegie Classification (top right) and locale (bottom left), and retention against the size of the entering cohort (bottom right)."
+
+u1 <- ggplot(colleges, aes(ret)) +
+  geom_histogram(binwidth = 2, fill = "#366A9F", colour = "white") +
+  labs(title = "First-year retention", x = "Retention (%)",
+       y = "Universities") +
+  theme_minimal(base_size = 8)
+
+u2 <- ggplot(colleges, aes(carnegie, ret)) +
+  geom_boxplot(colour = "#366A9F", outlier.alpha = 0.5) +
+  coord_flip() +
+  labs(title = "By Carnegie Classification", x = NULL,
+       y = "Retention (%)") +
+  theme_minimal(base_size = 8)
+
+u3 <- ggplot(colleges, aes(locale, ret)) +
+  geom_boxplot(colour = "#366A9F", outlier.alpha = 0.5) +
+  coord_flip() +
+  labs(title = "By locale", x = NULL, y = "Retention (%)") +
+  theme_minimal(base_size = 8)
+
+u4 <- ggplot(colleges, aes(cohort, ret)) +
+  geom_point(alpha = 0.4, size = 0.7, colour = "#366A9F") +
+  scale_x_log10(labels = scales::comma) +
+  labs(title = "By entering cohort size", x = "Cohort size (log scale)",
+       y = "Retention (%)") +
+  theme_minimal(base_size = 8)
+
+(u1 | u2) / (u3 | u4)
+```
+
+### Bivariate EDA
+
+Retention differed across institutional categories (@fig-univariate, top right and bottom left). Doctoral universities had a mean retention rate of `r round(carnegie_ret$mean[1], 1)`%, compared with `r round(carnegie_ret$mean[2], 1)`% for master's universities and `r round(carnegie_ret$mean[3], 1)`% for baccalaureate and other universities, classified according to the 2021 Carnegie Basic Classification (Table \ref{tbl-variables}). Universities in cities and suburbs also had higher mean retention rates (`r round(locale_ret$mean[1], 1)`% and `r round(locale_ret$mean[2], 1)`%) than those in towns (`r round(locale_ret$mean[3], 1)`%) and rural areas (`r round(locale_ret$mean[4], 1)`%). Mean retention across geographic regions ranged from `r round(min(region_ret$mean), 1)`% to `r round(max(region_ret$mean), 1)`% (Appendix A). Since universities in these categories also differ in their student populations and available resources, we included Carnegie Classification, locale, and geographic region as categorical controls in our subsequent models. Additionally, the variability in retention decreased with increasing cohort size (@fig-univariate, bottom right).
+
+Next, we examined the relationship between retention and each quantitative predictor (@fig-bivariate). For each predictor, we compared a linear fit with a penalized regression spline, a smooth curve whose flexibility is estimated from the data. Among student and institutional characteristics, average SAT score had the strongest marginal correlation with retention (r = `r r2(get_r("sat"))`), followed by undergraduate enrollment (r = `r r2(get_r("l_ugds"))`), while the share of Pell Grant recipients was negatively associated with retention (r = `r r2(get_r("pell"))`), with the negative association most pronounced among universities where fewer than about 40% of students received Pell Grants. Among institutional resources, average faculty salary (r = `r r2(get_r("facsal"))`), academic support spending (r = `r r2(get_r("l_acsp"))`), instructional spending (r = `r r2(get_r("l_inst"))`), and average institutional grant amount (r = `r r2(get_r("igrant"))`) were positively associated with retention. The relationship with faculty salary was nonlinear, with a steeper positive association at above-median salaries, while the relationships with instructional spending and grant amount were close to linear. In contrast, student services spending (r = `r r2(get_r("l_stsv"))`) and low-income net price (r = `r r2(get_r("net_low"))`) showed little marginal relationship with retention.
+
+```{r}
+#| label: fig-bivariate
+#| fig-width: 7.2
+#| fig-height: 2.15
+#| fig-cap: "Retention against selected student and institutional characteristics and institutional resources (available observations), with linear fits (dashed) and penalized regression splines (solid). Dollar amounts are in thousands."
+
+biv_vars <- c(
+  sat = "Average SAT", pell = "Pell share (%)",
+  l_ugds = "log undergraduate enrollment",
+  facsal = "Faculty salary per month",
+  l_inst = "log instruction per FTE",
+  l_acsp = "log(1 + academic support per FTE)",
+  igrant = "Institutional grant",
+  net_low = "Low-income net price"
+)
+
+colleges |>
+  select(ret, all_of(names(biv_vars))) |>
+  pivot_longer(-ret, names_to = "var", values_to = "value") |>
+  filter(!is.na(value)) |>
+  mutate(var = factor(biv_vars[var], levels = biv_vars)) |>
+  ggplot(aes(value, ret)) +
+  geom_point(alpha = 0.25, size = 0.5, colour = "#366A9F") +
+  geom_smooth(method = "lm", formula = y ~ x, se = FALSE,
+              colour = "grey40", linetype = "dashed", linewidth = 0.5) +
+  geom_smooth(method = "gam", formula = y ~ s(x, k = 5), se = FALSE,
+              colour = "black", linewidth = 0.5) +
+  facet_wrap(~var, scales = "free_x", nrow = 2) +
+  labs(x = NULL, y = "Retention (%)") +
+  theme_minimal(base_size = 8)
+```
+
+### Relationships Among Predictors
+
+We also examined correlations among the predictors (Appendix A). Average net price and low-income net price were the most strongly correlated pair of predictors (r = `r r2(cor_mat["net", "net_low"])`). Given their strong correlation and the sensitivity of their estimated associations to including both measures (Appendix D), we retained only low-income net price, which is most relevant to affordability for students with greater financial need. Instructional spending was also correlated with academic support spending (r = `r r2(cor_mat["l_inst", "l_acsp"])`) and faculty salary (r = `r r2(cor_mat["l_inst", "facsal"])`). Since universities with greater financial resources may have higher expenditures across multiple categories, distinguishing the individual associations of these resources with retention is difficult, motivating our use of regularized variable selection.
+
+### Adjusted Relationships
+
+Since universities with more resources tend to enroll better-prepared students, the observed marginal associations may partly reflect differences in student characteristics (e.g., faculty salary and average SAT score have r = `r r2(cor_mat["sat", "facsal"])`). We therefore separately added each institutional resource to a generalized additive model (GAM; Section 3.1) containing all student and institutional characteristics (Appendix A, Table \ref{tbl-conditional}). To compare these models, we used the Akaike information criterion (AIC), which measures how well a model fits while penalizing its complexity (lower is better); we treated small AIC differences as exploratory rather than conclusive. After accounting for student and institutional characteristics, `r n_cond_sig` of the `r length(resources)` resources showed evidence of an association with retention ($p < 0.05$), most notably faculty salary and low-income net price, while the association with grant amount was no longer statistically significant and the adjusted association between instructional spending and retention was nonlinear. Several adjusted relationships were nonlinear (e.g., for faculty salary and instructional spending, a spline lowered the AIC relative to a linear term by `r r2(cond_get("facsal", "spline_gain"))` and `r r2(cond_get("l_inst", "spline_gain"))`), and splines for the characteristics lowered the AIC relative to linear terms by `r r2(ctrl_aic_gain)`, which motivated our use of penalized splines for both characteristics and resources. However, these adjustments cannot account for unmeasured differences between universities.
+
+### Interactions and Residual Variability
+
+Since the importance of financial aid and support services may vary with students' financial needs, we examined whether the relationships between retention and low-income net price, student services spending, and grant aid differ across Pell shares, and whether instructional spending differs across Carnegie classifications. The most pronounced differences across Pell share groups involved low-income net price (@fig-interaction, left): among universities in the highest third of Pell share, retention declined by `r r2(abs(pell_slopes$slope[3]))` percentage points per \$1,000 increase in low-income net price, compared with `r r2(abs(pell_slopes$slope[1]))` and `r r2(abs(pell_slopes$slope[2]))` points in the lowest and middle thirds. Adding this interaction to a GAM with all predictors lowered the AIC by `r r2(int_aic["net_low_pell"])`, compared with `r r2(int_aic["stsv_pell"])` for student services and `r r2(int_aic["igrant_pell"])` for grant aid, while the Carnegie interaction increased it. Given the observed differences across Pell share groups and the largest reduction in AIC, we evaluated this interaction in our subsequent modeling.
+
+```{r}
+#| label: fig-interaction
+#| fig-width: 7.2
+#| fig-height: 1.6
+#| fig-cap: "Left: retention against low-income net price, with linear fits within each third of Pell share (net price in thousands of dollars). Right: residual standard deviation of a GAM with only student and institutional characteristics, by thirds of cohort size and Pell share."
+
+i1 <- eda |>
+  mutate(pell_t = factor(tercile(pell), labels = c("Low", "Middle", "High"))) |>
+  ggplot(aes(net_low, ret, colour = pell_t)) +
+  geom_point(alpha = 0.3, size = 0.5) +
+  geom_smooth(method = "lm", formula = y ~ x, se = FALSE, linewidth = 0.7) +
+  scale_colour_viridis_d(option = "mako", begin = 0.15, end = 0.75) +
+  labs(x = "Low-income net price", y = "Retention (%)",
+       colour = "Pell share") +
+  theme_minimal(base_size = 8)
+
+i2 <- tibble(
+  third = factor(rep(c("Lowest", "Middle", "Highest"), 2),
+                 levels = c("Lowest", "Middle", "Highest")),
+  group = rep(c("Cohort size", "Pell share"), each = 3),
+  sd = c(sd_size, sd_pell)
+) |>
+  ggplot(aes(third, sd, fill = group)) +
+  geom_col(position = "dodge") +
+  scale_fill_viridis_d(option = "mako", begin = 0.3, end = 0.75) +
+  labs(x = "Third of universities", y = "Residual SD (pp)", fill = NULL) +
+  theme_minimal(base_size = 8)
+
+i1 + i2
+```
+
+Lastly, we examined the residuals from a GAM containing only student and institutional characteristics (@fig-interaction, right). The residual standard deviation was `r r2(sd_size[1])` percentage points among universities in the smallest third of cohort sizes, compared with `r r2(sd_size[2])` and `r r2(sd_size[3])` in the middle and largest thirds, and increased from `r r2(sd_pell[1])` to `r r2(sd_pell[3])` points from the lowest to the highest third of Pell share. These differences in residual variability motivated a location-scale GAM that allows prediction interval widths to vary across universities. The residual distribution was also left-skewed (skewness = `r r2(resid_skew)`), reflecting several universities with substantially lower retention than predicted.
+
+# Methodology
+
+Table \ref{tbl-decisions} summarizes how each finding from our EDA informed our modeling approach. We evaluated all models using `r n_rep` repetitions of 10-fold cross-validation on identical held-out universities. With `r n_final` universities, estimates from a single train-test split could depend heavily on which universities are in the test set; ten folds use 90% of the data for fitting, and repetition reduces dependence on any one partition. Imputation, variable selection, and model fitting used only the training folds. We evaluated point predictions using the root mean squared error (RMSE), which weights large errors more heavily, the mean absolute error (MAE), the average absolute prediction error in percentage points, and the out-of-sample $R^2$, which measures performance relative to predicting the mean retention rate. We evaluated prediction intervals by their coverage (the share of held-out universities inside their interval, ideally 95%) and average width.
+
+```{r}
+#| label: decision-table
+#| results: asis
+
+tibble(
+  `EDA finding` = c(
+    "Spending, endowment, appropriations, and enrollment are right-skewed",
+    "Retention is strongly related to characteristics, which are correlated with resources",
+    "Several relationships are nonlinear, including after adjustment",
+    "Resources are correlated; the two net price measures are nearly redundant",
+    "Retention--net price relationship differs by Pell share",
+    "Residual spread decreases with cohort size and increases with Pell share",
+    "Additive model may miss interactions"
+  ),
+  `Modeling decision` = c(
+    "Log transformations",
+    "Baseline GAM; characteristics kept in every model",
+    "Penalized splines; penalized-selection GAM",
+    "Elastic Net; low-income net price only",
+    "Test net price $\\times$ Pell share interaction",
+    "Location-scale GAM for prediction intervals",
+    "Random forest benchmark"
+  )
+) |>
+  latex_table(
+    caption = "Key findings from our EDA informing our modeling approach.",
+    align = c("p{9.6cm}", "p{5.9cm}"), font_size = 8, row_spacing = 1.0,
+    label = "tbl-decisions"
+  )
+```
+
+## Baseline GAM
+
+We first fit a generalized additive model (GAM) using only student and institutional characteristics to establish a baseline for evaluating the additional predictive contribution of institutional resources. Since our EDA revealed nonlinear relationships between several predictors and retention, we chose a GAM because it allows us to flexibly model these relationships using penalized regression splines while maintaining an additive structure that allows us to interpret individual predictor relationships after accounting for the other predictors. For university $i$, with numerical characteristics $z_{i1}, \ldots, z_{i7}$ (SAT, admission rate, Pell share, share aged 25 or older, enrollment, appropriations, and endowment) and categorical characteristics $\mathbf{w}_i$ (Carnegie Classification, locale, region, and the missing-SAT, open-admission, and zero-appropriation indicators), the baseline model is
+$$
+Y_i = \beta_0 + \sum_{j=1}^{7} f_j(z_{ij}) + \boldsymbol\gamma^\top \mathbf{w}_i + \varepsilon_i, \qquad \varepsilon_i \sim N(0, \sigma^2),
+$$ {#eq-base}
+where each $f_j$ is a penalized regression spline. The complexity of each fitted curve is controlled by a smoothing penalty estimated using restricted maximum likelihood (REML), which discourages curvature the data do not support. Given our sample size, we used a basis dimension of $k = 5$ to limit the complexity of each smooth function.
+
+## Variable Selection Using Elastic Net
+
+Since our EDA revealed substantial correlations among several institutional resources, we used Elastic Net regression for variable selection and to address multicollinearity among these predictors. In particular, instructional spending was correlated with academic support spending (r = `r r2(cor_mat["l_inst", "l_acsp"])`) and faculty salary (r = `r r2(cor_mat["l_inst", "facsal"])`), suggesting that these resources may contain overlapping predictive information. Elastic Net combines the L1 penalty of lasso regression, which performs variable selection by shrinking coefficients to zero, with the L2 penalty of ridge regression, which stabilizes coefficient estimates in the presence of correlated predictors. While lasso may arbitrarily select one predictor among a group of highly correlated predictors and ridge does not perform explicit variable selection, Elastic Net balances sparsity and coefficient stability, allowing groups of correlated predictors to be retained when they contribute to predictive performance. This makes Elastic Net particularly appropriate for our analysis, as our objective is to identify a parsimonious subset of institutional resources that provides additional predictive information about retention beyond student and institutional characteristics. Elastic Net estimates
+$$
+\min_{\boldsymbol\theta, \boldsymbol\beta}\; \frac{1}{2n}\sum_{i=1}^{n}\left(y_i - \beta_0 - \mathbf{c}_i^\top\boldsymbol\theta - \mathbf{x}_i^\top\boldsymbol\beta\right)^2 + \lambda \left[\alpha\lVert\boldsymbol\beta\rVert_1 + \tfrac{1-\alpha}{2}\lVert\boldsymbol\beta\rVert_2^2\right],
+$$ {#eq-enet}
+where $\mathbf{x}_i$ contains the standardized resources and $\mathbf{c}_i$ the characteristics, whose coefficients $\boldsymbol\theta$ are not penalized, allowing us to select resources while accounting for student and institutional characteristics. We chose $\alpha \in \{0.25, 0.5, 0.75, 1\}$ and $\lambda$ by inner 10-fold cross-validation, using both the $\lambda$ that minimizes cross-validated error and the larger $\lambda$ within one standard error of the minimum (which favors a more parsimonious model). Since our Elastic Net specification models predictors as linear terms, it may overlook resources whose relationships with retention are primarily nonlinear.
+
+## Extended GAM
+
+We extended the baseline GAM by incorporating the institutional resources selected through Elastic Net as additional smooth terms. This allowed us to estimate potentially nonlinear relationships between these resources and retention after accounting for student and institutional characteristics. By comparing the out-of-sample predictive performance of the extended and baseline GAMs, we assessed the additional predictive contribution of institutional resources:
+$$
+Y_i = \beta_0 + \sum_{j=1}^{7} f_j(z_{ij}) + \boldsymbol\gamma^\top \mathbf{w}_i + \sum_{k \in S} g_k(x_{ik}) + \varepsilon_i,
+$$ {#eq-ext}
+where $S$ denotes the set of resources selected through Elastic Net. We also compared it with a model in which the selected resources entered as linear terms. Since Elastic Net selects variables based on linear relationships, we also fit a penalized-selection GAM containing all resources as shrinkage splines, which can be shrunk toward zero, while retaining all characteristics. Finally, we evaluated the interaction between low-income net price and Pell share identified in our EDA.
+
+## Prediction Intervals
+
+Given the differences in residual variability across cohort sizes and Pell shares observed in our EDA, we fit a location-scale version of the penalized-selection GAM, which allows both the conditional mean and standard deviation of retention to vary across universities:
+$$
+Y_i \sim N(\mu_i, \sigma_i^2), \qquad \log(\sigma_i - 0.01) = \gamma_0 + h_1(\log n_i) + h_2(\text{Pell}_i),
+$$ {#eq-ls}
+where the conditional mean $\mu_i$ follows the specification of the penalized-selection GAM, $n_i$ is the size of the entering cohort, $h_1$ and $h_2$ are smooth functions, and the constant 0.01 provides a positive lower bound for the standard deviation. An approximate 95% prediction interval for a university with a given predictor profile is $\hat\mu_i \pm 1.96\sqrt{\widehat{\mathrm{se}}(\hat\mu_i)^2 + \hat\sigma_i^2}$. To assess whether modeling nonconstant variance improved the reliability of our prediction intervals, we compared the coverage and width of intervals from the location-scale and constant-variance GAMs, which share the same mean specification.
+
+## Random Forest Benchmark
+
+Although our GAMs allow for nonlinear relationships between individual predictors and retention, their additive structure does not account for interactions unless these are explicitly included. In contrast, random forests can automatically capture both nonlinear relationships and interactions among predictors by averaging the predictions of $B$ regression trees, $\hat f_{\text{RF}}(\mathbf{x}) = B^{-1}\sum_{b=1}^{B} T_b(\mathbf{x})$, each grown on a bootstrap sample. However, relationships between individual predictors and the response are generally less straightforward to interpret, and standard regression random forests do not directly provide prediction intervals. Given our interest in interpreting individual predictor relationships and quantifying predictive uncertainty, we used a GAM as our primary modeling approach and fit a random forest (500 trees, default settings) as a benchmark to assess whether the GAM achieves comparable out-of-sample predictive accuracy.
+
+## Downstream Use of the Model
+
+Our final model is intended to support administrators in evaluating institutional resources and planning retention initiatives. Its estimated relationships can help identify where further program evaluation may be warranted, and its prediction intervals give the range of retention rates expected for universities with similar characteristics and resources, allowing administrators to contextualize their own retention rate. Since our data are observational, these comparisons describe differences between universities rather than the effects of changing resource allocation within a university.
+
+# Results
+
+## Model Comparison and Variable Selection
+
+The baseline GAM, which contains only student and institutional characteristics, achieved an out-of-sample $R^2$ of `r r3(metric("base", "r2"))` and an RMSE of `r r2(metric("base", "rmse"))` percentage points (Table \ref{tbl-perf}). Although Elastic Net consistently selected several institutional resources under the minimum-error rule (`r sum(sel_freq$freq_min == 1)` in every training fold and a median of `r median(n_sel$n_min)` of the `r length(resources)` per fold), their inclusion reduced the RMSE by only `r r2(abs(gain_enmin[["mean"]]))` percentage points (Appendix B). Under the more conservative one-standard-error rule, no institutional resources were selected in any of the `r n_rep * n_fold` training folds, resulting in a GAM identical to the baseline. This suggests that institutional resources provide relatively little additional predictive information after accounting for student and institutional characteristics. Incorporating the selected resources as smooth rather than linear terms yielded similar predictive accuracy (difference of `r r2(abs(gain_spline[["mean"]]))` points). Elastic Net also selected instructional spending in only `r pct(sel_freq$freq_min[sel_freq$var == "l_inst"], 0)`% of folds despite its nonlinear association in the final GAM, a limitation of linear selection.
+
+```{r}
+#| label: performance-table
+#| results: asis
+
+cv_summary |>
+  mutate(order = match(model, names(model_labels)),
+         Model = model_labels[model],
+         RMSE = sprintf("%.2f (%.2f)", rmse, rmse_sd),
+         MAE = sprintf("%.2f", mae),
+         `$R^2$` = sprintf("%.3f", r2)) |>
+  arrange(order) |>
+  select(Model, RMSE, MAE, `$R^2$`) |>
+  latex_table(
+    caption = paste(
+      "Out-of-sample performance from", n_rep, "repetitions of 10-fold",
+      "cross-validation, computed from all held-out predictions within each",
+      "repetition and averaged. RMSE and MAE are in percentage points; the",
+      "standard deviation of the RMSE across repetitions is in parentheses."
+    ),
+    align = "lrrr", font_size = 8, label = "tbl-perf"
+  )
+```
+
+Our final model, the location-scale version of the penalized-selection GAM, achieved an RMSE of `r r2(metric("ls", "rmse"))` and an $R^2$ of `r r3(metric("ls", "r2"))`, improving on the baseline by `r r2(abs(gain_all[["mean"]]))` percentage points of RMSE (with a lower RMSE in `r pct(gain_all[["share"]], 0)`% of folds) and performing similarly to the minimum-error Elastic Net GAM (a difference of `r r2(abs(gain_all_en[["mean"]]))` points). Although our EDA suggested a potential interaction between low-income net price and Pell share, incorporating this interaction into the constant-variance GAM did not improve out-of-sample predictive accuracy (RMSE change of `r sprintf("%+.2f", gain_int[["mean"]])` points), so we retained the simpler additive specification. The random forest achieved a slightly lower RMSE of `r r2(metric("rf", "rmse"))` ($R^2$ = `r r3(metric("rf", "r2"))`), but was more accurate than the GAM in only `r pct(gain_rf[["share"]], 0)`% of folds, so the GAM achieved comparable predictive accuracy while allowing each relationship to be interpreted and providing prediction intervals (@fig-fit, left). These performance estimates may be somewhat optimistic, since our EDA and model selection were informed by the full dataset and the cross-validation results. Universities in the same state may also share funding systems; in a separate cross-validation in which universities from the same state were assigned to the same fold, the $R^2$ of the baseline and penalized-selection GAMs decreased to `r r3(state_base[["r2"]])` and `r r3(state_all[["r2"]])`, but resources still improved predictions.
+
+```{r}
+#| label: fig-fit
+#| fig-width: 7.2
+#| fig-height: 1.55
+#| fig-cap: "Left: observed retention against out-of-fold predictions from the final model (first cross-validation repetition), with the line of perfect prediction. Right: width of the 95% prediction intervals against entering cohort size."
+
+fit_df <- cv_pred |> filter(rep == 1)
+
+f1 <- ggplot(fit_df, aes(ls, y)) +
+  geom_abline(linetype = "dashed", colour = "grey40") +
+  geom_point(alpha = 0.4, size = 0.6, colour = "#366A9F") +
+  labs(x = "Predicted retention (%)", y = "Observed retention (%)") +
+  theme_minimal(base_size = 8)
+
+f2 <- fit_df |>
+  mutate(width = ls_hi - ls_lo) |>
+  ggplot(aes(cohort, width)) +
+  geom_point(alpha = 0.4, size = 0.6, colour = "#366A9F") +
+  scale_x_log10(labels = scales::comma) +
+  labs(x = "Entering cohort size (log scale)",
+       y = "Width of 95% interval (pp)") +
+  theme_minimal(base_size = 8)
+
+f1 + f2
+```
+
+## Institutional Resources and Retention
+
+```{r}
+#| label: results-helpers
+#| include: false
+
+fmt_level <- function(v, x) {
+  case_when(
+    v == "l_inst" ~ paste0("\\$", format(round(1000 * exp(x) / 100) * 100,
+                                         big.mark = ",", trim = TRUE)),
+    v %in% c("l_acsp", "l_stsv", "l_insu") ~
+      paste0("\\$", format(round(1000 * expm1(x) / 100) * 100,
+                           big.mark = ",", trim = TRUE)),
+    v %in% c("facsal", "igrant", "net_low") ~
+      paste0("\\$", format(round(1000 * x / 100) * 100, big.mark = ",",
+                           trim = TRUE)),
+    .default = as.character(round(x, 1))
+  )
+}
+
+# Partial association with instructional spending at its 2nd percentile and
+# median, used to describe the shape of the curve.
+inst_q <- quantile(eda$l_inst, c(0.02, 0.5))
+inst_grid <- typical[rep(1, 2), ]
+inst_grid$l_inst <- inst_q
+inst_curve <- predict(m_final, inst_grid, type = "terms")[, "s(l_inst)"]
+```
+
+Table \ref{tbl-scenario} and @fig-effects summarize the `r length(evidence)` institutional resources with evidence of an adjusted association with retention in the final model (Appendix B). To assess the magnitude of these associations on a practical scale, we compared predicted retention for a hypothetical public master's university in a Southeastern city, with the remaining numerical predictors at their medians, when each resource is at its 25th or 75th percentile. Average faculty salary showed the most consistent association with retention across our sensitivity analyses: predicted retention for a university with an average monthly faculty salary of `r fmt_level("facsal", scenario$hi[scenario$var == "facsal"])` was `r r2(sdiff("facsal"))` percentage points higher than for one with `r fmt_level("facsal", scenario$lo[scenario$var == "facsal"])` (95% CI: `r r2(scenario$diff_lo[scenario$var == "facsal"])` to `r r2(scenario$diff_hi[scenario$var == "facsal"])`). Differences in faculty salaries may also reflect regional costs of living, institutional prestige, and other characteristics not captured by our model, so this does not necessarily mean that raising salaries would raise retention. A higher net price for students from families earning under \$30,000 was associated with lower retention, with a difference of `r r2(sdiff("net_low"))` points between `r fmt_level("net_low", scenario$lo[scenario$var == "net_low"])` and `r fmt_level("net_low", scenario$hi[scenario$var == "net_low"])` (95% CI: `r r2(scenario$diff_lo[scenario$var == "net_low"])` to `r r2(scenario$diff_hi[scenario$var == "net_low"])`), and both estimated relationships were approximately linear.
+
+```{r}
+#| label: fig-effects
+#| fig-width: 7.2
+#| fig-height: 1.75
+#| fig-cap: "Estimated partial associations between retention and the institutional resources with evidence of an adjusted association in the final model, with approximate 95% confidence bands, holding all other predictors fixed. The vertical axis is the partial contribution to predicted retention (percentage points); dollar amounts are in thousands."
+
+effect_labels <- c(
+  l_inst = "log instruction per FTE",
+  l_acsp = "log(1 + academic support per FTE)",
+  l_stsv = "log(1 + student services per FTE)",
+  l_insu = "log(1 + inst. support per FTE)",
+  facsal = "Faculty salary per month", stufac = "Student-faculty ratio",
+  ftfac = "Full-time faculty share (%)", igrant = "Institutional grant",
+  igrant_p = "Share receiving grant (%)",
+  net_low = "Low-income net price"
+)
+
+map_dfr(evidence, \(v) {
+  g <- typical[rep(1, 100), ]
+  g[[v]] <- seq(quantile(eda[[v]], 0.02), quantile(eda[[v]], 0.98),
+                length.out = 100)
+  p <- predict(m_final, g, type = "terms", se.fit = TRUE)
+  col <- paste0("s(", v, ")")
+  tibble(var = v, x = g[[v]], fit = p$fit[, col],
+         lo = p$fit[, col] - 2 * p$se.fit[, col],
+         hi = p$fit[, col] + 2 * p$se.fit[, col])
+}) |>
+  mutate(var = factor(effect_labels[var], levels = effect_labels[evidence])) |>
+  ggplot(aes(x, fit)) +
+  geom_hline(yintercept = 0, linetype = "dashed", colour = "grey50") +
+  geom_ribbon(aes(ymin = lo, ymax = hi), fill = "#366A9F", alpha = 0.2) +
+  geom_line(colour = "#366A9F") +
+  facet_wrap(~var, scales = "free_x", nrow = 1) +
+  labs(x = NULL, y = "Partial association (pp)") +
+  theme_minimal(base_size = 7)
+```
+
+The estimated relationship between instructional spending and retention was nonlinear (@fig-effects): predicted retention increased by about `r round(inst_curve[2] - inst_curve[1], 1)` points as instructional spending increased from its 2nd percentile (`r fmt_level("l_inst", inst_q[1])` per FTE) to its median (`r fmt_level("l_inst", inst_q[2])`), with little difference above that level, suggesting that the association was concentrated at lower expenditure levels; however, the difference between its 25th and 75th percentiles was small, with a confidence interval that included zero (`r r2(sdiff("l_inst"))` points; 95% CI: `r r2(scenario$diff_lo[scenario$var == "l_inst"])` to `r r2(scenario$diff_hi[scenario$var == "l_inst"])`). The weak positive association with the student-faculty ratio (`r r2(sdiff("stufac"))` points) likely reflects other differences between universities. Academic support spending and grant amounts, which were associated with retention before adjustment, were shrunk toward zero, and student services and institutional support spending, the full-time faculty share, and the share receiving institutional grants were shrunk to zero. The limited evidence of adjusted associations for these broad spending categories does not imply that specific programs or services funded through them are ineffective. In comparison, several student and institutional characteristics showed larger differences in predicted retention between their 25th and 75th percentiles: `r r2(sdiff("sat", scenario_ctrl))` points between the 25th and 75th percentiles of average SAT score, `r r2(sdiff("pell", scenario_ctrl))` points for Pell share, and `r r2(sdiff("l_ugds", scenario_ctrl))` points for undergraduate enrollment.
+
+```{r}
+#| label: scenario-table
+#| results: asis
+
+scenario |>
+  mutate(
+    Resource = resource_names[var],
+    `25th pct.` = fmt_level(var, lo),
+    `75th pct.` = fmt_level(var, hi),
+    `Retention at 25th` = sprintf("%.1f (%.1f--%.1f)", pred_lo, pi_lo_25, pi_hi_25),
+    `Retention at 75th` = sprintf("%.1f (%.1f--%.1f)", pred_hi, pi_lo_75, pi_hi_75),
+    `Difference (95\\% CI)` = sprintf("%+.2f (%+.2f, %+.2f)", diff, diff_lo, diff_hi)
+  ) |>
+  select(Resource, `25th pct.`, `75th pct.`, `Retention at 25th`,
+         `Retention at 75th`, `Difference (95\\% CI)`) |>
+  latex_table(
+    caption = paste(
+      "Predicted retention (\\%) from the final model for a hypothetical",
+      "public master's university in a Southeastern city, with all other",
+      "predictors at their medians, when each resource is at its 25th or",
+      "75th percentile. Values in parentheses are 95\\% prediction",
+      "intervals for a university with that profile; the last column gives",
+      "the difference in percentage points with a 95\\% confidence interval."
+    ),
+    align = "lrrrrr", font_size = 8, column_spacing = 3,
+    label = "tbl-scenario"
+  )
+```
+
+## Prediction Accuracy and Uncertainty
+
+Across the repeated cross-validation splits, `r pct(cov_ls_all)`% of observed retention rates fell within the final model's 95% prediction intervals, with an average width of `r r2(w_ls_all)` percentage points, compared with `r pct(cov_c_all)`% and `r r2(w_c_all)` points for the constant-variance version (Appendix C). The constant-variance model tended to underestimate predictive uncertainty for universities with small cohorts (`r pct(coverage$cov_c[1])`% coverage) and overestimate it for those with large cohorts (`r pct(coverage$cov_c[3])`%). The location-scale intervals adapt to cohort size (@fig-fit, right), giving more consistent coverage (`r pct(coverage$cov_ls[1])`%, `r pct(coverage$cov_ls[2])`%, and `r pct(coverage$cov_ls[3])`% from the smallest to the largest third). Overall coverage remained below the nominal 95% level, consistent with the heavier lower tail observed in our residual diagnostics (`r pct(below_ls)`% of universities fell below their interval and `r pct(above_ls)`% above it). For the hypothetical university in Table \ref{tbl-scenario}, the 95% prediction interval spans `r r2(typical_pred$ls_hi - typical_pred$ls_lo)` points (`r round(typical_pred$ls_lo, 1)`% to `r round(typical_pred$ls_hi, 1)`%), substantially wider than the differences in predicted retention associated with any single resource. This suggests that resource levels alone provide a limited basis for setting precise retention targets.
+
+\FloatBarrier
+
+# Conclusion
+
+Our analysis examined the relationships between institutional resources and first-year retention across `r n_final` U.S. public four-year universities, as well as the accuracy and reliability with which retention could be predicted. Table \ref{tbl-recommendations} summarizes our main findings and their implications for administrators.
+
+```{r}
+#| label: recommendations-table
+#| results: asis
+
+tibble(
+  `Finding from our analysis` = c(
+    "Higher net prices for students from families earning less than \\$30,000 are associated with lower retention",
+    "Higher average faculty salaries are associated with higher retention",
+    "Lower instructional spending is associated with lower retention primarily among universities with relatively low expenditures",
+    "Academic support, student services, and institutional support spending and institutional grant amounts show little or no adjusted association with retention",
+    "Student and institutional characteristics explain most of the predictable variation in retention"
+  ),
+  `Recommendation for university administrators` = c(
+    "Expand need-based financial aid by targeting institutional grants toward low-income students with unmet financial need, including expenses beyond tuition such as housing, textbooks, and transportation, and consider renewable grants that provide consistent support throughout their studies",
+    "Review faculty compensation relative to comparable universities and consider targeted salary adjustments in departments experiencing difficulties with faculty recruitment and retention",
+    "At universities with relatively low instructional expenditures, evaluate whether existing funding adequately supports course availability, instructional staffing, and first-year academic needs before considering additional investments",
+    "Evaluate existing programs based on student participation, academic outcomes, and retention before allocating additional funds to broad spending categories; targeted programs such as supplemental instruction in introductory courses with high failure and withdrawal rates are a natural starting point",
+    "Develop targeted first-year support programs, including summer bridge programs, proactive academic advising, and structured academic support for students who may face greater barriers to completing their first year"
+  )
+) |>
+  latex_table(
+    caption = paste(
+      "Main findings from our analysis, after accounting for student and",
+      "institutional characteristics, and recommendations for administrators."
+    ),
+    align = c("p{6.2cm}", "p{9.3cm}"), font_size = 8, row_spacing = 1.05,
+    label = "tbl-recommendations"
+  )
+```
+
+Taken together, our findings suggest that differences in first-year retention across public universities are more strongly associated with student and institutional characteristics than with institutional resource levels alone. Among the resources examined, faculty salary and low-income net price showed the most consistent associations with retention across our sensitivity analyses, suggesting that faculty compensation and affordability for low-income students warrant particular attention. Higher instructional spending was associated with higher retention primarily among universities with relatively low expenditures, with little additional difference at higher spending levels. This finding, along with the weak adjusted associations of other expenditure categories, suggests that administrators should evaluate how existing funds are allocated across specific programs and services rather than focusing exclusively on overall expenditure levels. Furthermore, the relatively wide prediction intervals from our final location-scale GAM (averaging approximately `r round(w_ls_all)` percentage points in width) indicate that substantial predictive uncertainty remains even after accounting for student and institutional characteristics and resources. Our hope is that these findings can help administrators make more informed decisions regarding financial aid, faculty compensation, and institutional resource allocation.
+
+Our analysis has several limitations. Since our data are observational and cross-sectional, the estimated associations may reflect unmeasured differences between universities and cannot establish the effects of changes in institutional resources on retention. Furthermore, our expenditure measures describe institution-wide spending rather than resources specifically available to first-year students, and our institution-level data do not allow us to examine individual student outcomes. Our analysis also focuses on a single entering cohort, and our response does not distinguish between students who discontinue their education and those who transfer to another university. Future work could incorporate longitudinal and student-level data to examine how changes in institutional resources relate to retention over time and across different student populations.
+
+\FloatBarrier
+\newpage
+
+# Appendix {.unnumbered}
+
+## Appendix A: Data and Exploratory Data Analysis {.unnumbered}
+
+Table \ref{tbl-flow} reports the number of universities remaining after each sample restriction, and Table \ref{tbl-missing} summarizes predictor missingness before imputation. `r if (nrow(neg_net_low) > 0) neg_net_low$INSTNM[1] else ""` reported a negative low-income net price, which can occur when grant aid exceeds the cost of attendance, so we retained the reported value.
+
+```{r}
+#| label: appendix-flow
+#| results: asis
+
+sample_steps |>
+  transmute(`Restriction (applied in order)` = step,
+            `Universities remaining` = fmt_int(n)) |>
+  latex_table(
+    caption = "Number of universities remaining after each sample restriction.",
+    align = "lr", font_size = 8, label = "tbl-flow"
+  )
+```
+
+```{r}
+#| label: appendix-missing
+#| results: asis
+
+tibble(var = names(missing_share), share = missing_share) |>
+  filter(share > 0) |>
+  arrange(desc(share)) |>
+  transmute(Predictor = c(ctrl_names, resource_names)[var],
+            `Missing (\\%)` = sprintf("%.1f", 100 * share)) |>
+  latex_table(
+    caption = paste(
+      "Share of universities missing each predictor (predictors not listed",
+      "have no missing values). Admission rates for open-admission",
+      "universities are set to 1 before this calculation."
+    ),
+    align = "lr", font_size = 8, label = "tbl-missing"
+  )
+```
+
+Table \ref{tbl-skew} compares predictor skewness before and after logarithmic transformation. Variables that could take zero values were transformed using $\log(1 + x)$, where $x$ is measured in thousands of dollars.
+
+```{r}
+#| label: appendix-skew
+#| results: asis
+
+skew_tbl |>
+  transmute(Variable = label, Transformation = form,
+            `Skewness before` = r2(before), `Skewness after` = r2(after)) |>
+  latex_table(
+    caption = "Skewness of right-skewed predictors before and after transformation.",
+    align = "llrr", font_size = 8, label = "tbl-skew"
+  )
+```
+
+Table \ref{tbl-conditional} summarizes the results of adding each institutional resource separately to the baseline GAM. Pearson's correlation measures the strength and direction of the marginal linear association, while the effective degrees of freedom (EDF) describe the complexity of the fitted smooth (an EDF of 1 corresponds to a linear relationship). The approximate $p$-values assess adjusted associations, and the AIC differences compare model fit while accounting for complexity. Out-of-sample predictive accuracy was evaluated separately through cross-validation.
+
+```{r}
+#| label: appendix-conditional
+#| results: asis
+
+conditional |>
+  transmute(
+    Resource = resource_names[var],
+    `Marginal $r$` = r2(map_dbl(var, get_r)),
+    EDF = r2(edf),
+    `$p$-value` = fmt_p(p),
+    `AIC gain vs. baseline` = r2(gain),
+    `AIC gain, spline vs. linear` = r2(spline_gain)
+  ) |>
+  latex_table(
+    caption = paste(
+      "Each institutional resource added on its own to the baseline GAM",
+      "(average net price is shown for comparison). Marginal $r$ uses the",
+      "available observations; positive AIC gains favor the larger model."
+    ),
+    align = "lrrrrr", font_size = 8, column_spacing = 3,
+    label = "tbl-conditional"
+  )
+```
+
+@fig-cor presents the correlations among institutional resources and quantitative student and institutional characteristics. Mean retention across geographic regions (Bureau of Economic Analysis regions) ranged from `r round(min(region_ret$mean), 1)`% in the `r region_ret$region[which.min(region_ret$mean)]` to `r round(max(region_ret$mean), 1)`% in the `r region_ret$region[which.max(region_ret$mean)]`.
+
+```{r}
+#| label: fig-cor
+#| fig-width: 6.4
+#| fig-height: 4.3
+#| fig-cap: "Correlations among the institutional resources and the quantitative student and institutional characteristics (after transformation, using all available pairs of observations)."
+
+cor_labels <- c(
+  sat = "SAT", ADM = "Admission rate", pell = "Pell share",
+  age25 = "Aged 25+", l_ugds = "Enrollment", l_approp = "Appropriations",
+  l_endow = "Endowment", l_inst = "Instruction", l_acsp = "Academic support",
+  l_stsv = "Student services", l_insu = "Institutional support",
+  facsal = "Faculty salary", stufac = "Student-faculty ratio",
+  ftfac = "Full-time faculty", igrant = "Grant amount",
+  igrant_p = "Grant share", net_low = "Net price, low income",
+  net = "Net price, average"
+)
+cm <- cor_mat
+dimnames(cm) <- list(cor_labels[rownames(cm)], cor_labels[colnames(cm)])
+
+as_tibble(cm, rownames = "x") |>
+  pivot_longer(-x, names_to = "y", values_to = "r") |>
+  mutate(x = factor(x, levels = cor_labels),
+         y = factor(y, levels = rev(cor_labels))) |>
+  ggplot(aes(x, y, fill = r)) +
+  geom_tile(colour = "white") +
+  geom_text(aes(label = sprintf("%.1f", r),
+                colour = if_else(r < 0.3, "white", "black")), size = 1.8) +
+  scale_colour_identity() +
+  scale_fill_viridis_c(option = "mako", limits = c(-1, 1)) +
+  labs(x = NULL, y = NULL, fill = "r") +
+  theme_minimal(base_size = 7) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1),
+        panel.grid = element_blank())
+```
+
+## Appendix B: Variable Selection {.unnumbered}
+
+Table \ref{tbl-selection} reports Elastic Net selection frequencies across the `r n_rep * n_fold` cross-validation training folds under both regularization rules, along with each resource's EDF, approximate $p$-value in the final GAM, and random forest permutation importance (the mean increase in out-of-bag prediction error, scaled by its standard error). Inner cross-validation selected $\alpha = 1$ (lasso) in `r sum(alpha_counts$n[alpha_counts$alpha == 1])` of the `r n_rep * n_fold` folds. Median imputation was performed before inner cross-validation, so the tuning procedure incorporated information from the inner validation folds but not the outer test folds.
+
+```{r}
+#| label: appendix-selection
+#| results: asis
+
+sel_freq |>
+  left_join(final_smooth |> select(var, edf, p = `p-value`), by = "var") |>
+  transmute(
+    Resource = resource_names[var],
+    `Selected, 1-SE rule (\\%)` = pct(freq_1se, 0),
+    `Selected, min rule (\\%)` = pct(freq_min, 0),
+    `Final model EDF` = r2(edf),
+    `Final model $p$-value` = fmt_p(p),
+    `RF importance` = sprintf("%.1f", rf_importance[var])
+  ) |>
+  latex_table(
+    caption = paste(
+      "Elastic Net selection frequency across training folds, estimated",
+      "complexity and approximate significance in the final model, and",
+      "scaled random forest permutation importance. An EDF near zero indicates",
+      "that the smooth function was substantially shrunk toward zero."
+    ),
+    align = "lrrrrr", font_size = 8, column_spacing = 3,
+    label = "tbl-selection"
+  )
+```
+
+## Appendix C: Model Diagnostics {.unnumbered}
+
+Table \ref{tbl-coverage} compares the coverage and average width of out-of-fold prediction intervals across entering cohort sizes for the constant-variance and location-scale GAMs.
+
+```{r}
+#| label: coverage-table
+#| results: asis
+
+coverage |>
+  transmute(
+    `Cohort size` = c("Smallest third", "Middle third", "Largest third"),
+    Universities = round(n),
+    `Constant coverage (\\%)` = pct(cov_c),
+    `Constant width` = round(w_c, 1),
+    `Location-scale coverage (\\%)` = pct(cov_ls),
+    `Location-scale width` = round(w_ls, 1)
+  ) |>
+  latex_table(
+    caption = paste(
+      "Coverage and average width (percentage points) of out-of-fold 95\\%",
+      "prediction intervals by entering cohort size, for the constant-variance",
+      "and location-scale versions of the penalized-selection GAM."
+    ),
+    align = "lrrrrr", font_size = 8, column_spacing = 3,
+    label = "tbl-coverage"
+  )
+```
+
+@fig-diagnostics presents diagnostic plots for the penalized-selection GAM. The left panels correspond to the constant-variance model, while the right panels examine the standardized residuals of the location-scale model, obtained by dividing each residual by its estimated conditional standard deviation.
+
+```{r}
+#| label: fig-diagnostics
+#| fig-width: 7
+#| fig-height: 4.2
+#| fig-cap: "Diagnostics: residuals against fitted values for the constant-variance version (top left), normal Q-Q plot of the location-scale model's standardized residuals (top right), standardized residuals of the constant-variance version against leverage, sized by Cook's distance (bottom left), and the location-scale model's standardized residuals against cohort size (bottom right)."
+
+diag_df <- tibble(
+  fitted = fitted(m_const_final),
+  resid = residuals(m_const_final),
+  hat = m_const_final$hat,
+  std = resid / sqrt(m_const_final$sig2 * (1 - hat)),
+  cooks = cooks.distance(m_const_final),
+  ls_std = (eda$ret - fitted(m_final)[, 1]) * fitted(m_final)[, 2],
+  cohort = eda$cohort
+)
+ls_within <- mean(abs(diag_df$ls_std) <= 1.96)
+max_cook <- diag_df |> mutate(name = eda$INSTNM) |> slice_max(cooks, n = 1)
+
+d1 <- ggplot(diag_df, aes(fitted, resid)) +
+  geom_point(alpha = 0.4, size = 0.6, colour = "#366A9F") +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  geom_smooth(method = "loess", formula = y ~ x, se = FALSE,
+              colour = "grey30", linewidth = 0.6) +
+  labs(title = "Residuals vs fitted (constant variance)",
+       x = "Fitted retention (%)", y = "Residual") +
+  theme_minimal(base_size = 8)
+d2 <- ggplot(diag_df, aes(sample = ls_std)) +
+  stat_qq(alpha = 0.4, size = 0.6, colour = "#366A9F") +
+  stat_qq_line(linetype = "dashed") +
+  labs(title = "Normal Q-Q (location-scale)", x = "Theoretical quantiles",
+       y = "Standardized residual") +
+  theme_minimal(base_size = 8)
+d3 <- ggplot(diag_df, aes(hat, std)) +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  geom_point(aes(size = cooks), alpha = 0.4, colour = "#366A9F") +
+  scale_size_continuous(range = c(0.3, 3)) +
+  labs(title = "Residuals vs leverage", x = "Leverage",
+       y = "Standardized residual", size = "Cook's D") +
+  theme_minimal(base_size = 8)
+d4 <- ggplot(diag_df, aes(cohort, ls_std)) +
+  geom_point(alpha = 0.4, size = 0.6, colour = "#366A9F") +
+  geom_hline(yintercept = c(-1.96, 0, 1.96), linetype = c("dotted", "dashed", "dotted")) +
+  scale_x_log10(labels = scales::comma) +
+  labs(title = "Std. residuals vs cohort size (location-scale)",
+       x = "Cohort size (log scale)", y = "Standardized residual") +
+  theme_minimal(base_size = 8)
+
+(d1 + d2) / (d3 + d4)
+```
+
+
+```{r}
+#| label: appendix-smooth
+#| results: asis
+
+kc <- k.check(m_const_final)
+conc <- concurvity(m_const_final, full = TRUE)["worst", ]
+term_labels <- c(ctrl_names, resource_names)
+
+final_smooth |>
+  transmute(
+    Term = term_labels[var],
+    EDF = r2(edf),
+    `$p$-value` = fmt_p(`p-value`),
+    `$k$-index` = r2(kc[term, "k-index"]),
+    `$k$-index $p$` = r2(kc[term, "p-value"]),
+    `Worst concurvity` = r2(conc[term])
+  ) |>
+  latex_table(
+    caption = paste(
+      "Smooth terms in the mean of the final model (EDF and approximate",
+      "$p$-values), with basis-dimension checks ($k$-index and its",
+      "$p$-value) and worst-case concurvity from the constant-variance",
+      "version. Concurvity measures how well each smooth is approximated by",
+      "the other terms (0 to 1)."
+    ),
+    align = "lrrrrr", font_size = 8, row_spacing = 1.05,
+    label = "tbl-smooth"
+  )
+```
+
+The constant-variance model's residuals showed no clear pattern against fitted values. For the location-scale model, `r pct(ls_within, 0)`% of standardized residuals fell within $\pm 1.96$, although the Q-Q plot revealed a heavier lower tail than expected under normality, consistent with the undercoverage of our prediction intervals. The standardized residuals also showed similar variability across cohort sizes, suggesting that the location-scale model accounted for much of the observed heteroscedasticity. `r max_cook$name` had the largest Cook's distance, but excluding it did not materially change our primary findings (Appendix D). The basis-dimension checks in Table \ref{tbl-smooth} provided no evidence that the chosen basis dimension was inadequate ($p$-values of at least `r r2(min(kc[, "p-value"]))`). Concurvity was highest for state and local appropriations (`r r2(max(conc[-1]))`), consistent with its overlap with Carnegie Classification, region, and endowment, so we focused our interpretation on institutional resources rather than appropriations.
+
+## Appendix D: Sensitivity Analyses {.unnumbered}
+
+To assess the robustness of our findings, we refit the final model under alternative model specifications and sample restrictions. Table \ref{tbl-sensitivity} reports differences in predicted retention between the 25th and 75th percentiles of the net price and faculty salary measures, along with the institutional resources showing evidence of an adjusted association ($p < 0.05$ and EDF $> 0.5$).
+
+```{r}
+#| label: appendix-sensitivity
+#| results: asis
+
+sensitivity |>
+  transmute(
+    Specification = recode(Specification,
+      "Both net price measures" = "Including both net price measures",
+      "Average net price instead of low-income" = "Replacing low-income net price with average net price",
+      "Universities reporting SAT only" = "Restricting to universities reporting SAT scores"),
+    n = fmt_int(n),
+    `Low-income net price` = if_else(is.na(net_low), "--", sprintf("%+.2f", net_low)),
+    `Average net price` = if_else(is.na(net), "--", sprintf("%+.2f", net)),
+    `Faculty salary` = sprintf("%+.2f", facsal),
+    `Resources with evidence of an adjusted association` = str_replace_all(evidence, c(
+      "Net price, family income under \\\\\\$30K" = "low-income net price",
+      "Average faculty salary" = "faculty salary",
+      "Instructional spending" = "instruction",
+      "Student-faculty ratio" = "student-faculty ratio",
+      "Academic support spending" = "academic support",
+      "Average institutional grant" = "grant amount",
+      "Average net price" = "average net price"))
+  ) |>
+  latex_table(
+    caption = paste(
+      "Robustness of the main findings to alternative model specifications and sample restrictions.",
+      "Differences are in percentage points between the 25th and 75th",
+      "percentiles of each predictor for the hypothetical university",
+      "described in the Results."
+    ),
+    align = c("p{4.6cm}", "r", "r", "r", "r", "p{4.6cm}"), font_size = 7,
+    column_spacing = 3, row_spacing = 1.05, label = "tbl-sensitivity"
+  )
+```
+
+Faculty salary showed a consistent positive association with retention across all `r nrow(sensitivity)` specifications. Low-income net price showed a negative association in all `r sum(!is.na(sensitivity$net_low))` specifications that included it, with evidence of an adjusted association in `r sum(grepl("30K", sensitivity$evidence))`; the association was no longer significant when restricting the sample to universities reporting SAT scores. Both findings held when branch campuses were included and when the most influential university was excluded. Including both net price measures produced opposite-signed estimates with substantially larger magnitudes; given their strong correlation and the sensitivity of these estimates to model specification, we retained only low-income net price. Average net price alone showed no evidence of an adjusted association. The associations involving instructional spending and the student-faculty ratio were less consistent across specifications and should therefore be interpreted cautiously.
